@@ -241,6 +241,12 @@ describe('polish route', () => {
     assert.match(system, /IN YOUR HEAD ONLY and never in your reply/)
     assert.match(system, /no layer name, no heading, no note about your choice/)
     assert.match(system, /fits two layers, take the HIGHER one/)
+    assert.match(system, /YOUR REPLY IS THE NEW DRAFT/)
+    // The contract is the LAST block: a model uses the end of its context best.
+    assert.ok(
+      system.indexOf('YOUR REPLY IS THE NEW DRAFT') > system.indexOf('Before you output, check your own result'),
+      'the output contract comes after the checklist',
+    )
     assert.match(system, /Adding a REQUIREMENT is your job; adding an ACTION is not/)
     assert.match(system, /deleting or expiring logs/)
     assert.match(system, /confirm whatever is unclear/)
@@ -417,6 +423,17 @@ describe('polish route', () => {
     const { status, body } = await postPolish(app.polishRoute(), { text: '这个报错啥意思' })
     assert.equal(status, 502)
     assert.match(body.message, /version label/)
+    app.teardown()
+  })
+
+  it('keeps a version label the draft itself opened with', async () => {
+    const model = fakeModel({
+      chunks: [{ type: 'text-delta', index: 0, text: 'v2: change the timeout from 30s to 60s' }],
+    })
+    const app = await boot({ model })
+    const { status, body } = await postPolish(app.polishRoute(), { text: 'v2: change the timeout' })
+    assert.equal(status, 200)
+    assert.match(body.text, /^v2:/)
     app.teardown()
   })
 
