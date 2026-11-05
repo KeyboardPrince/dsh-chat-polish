@@ -57,9 +57,12 @@ before "fixing" any of them:
   under them for the chat-reply failure mode. Adding a rule means adding it to a
   block, not to a caller.
 - **`engines.dsh` is the only compatibility declaration in this package.**
-- **The mode menu's panel is `fixed`, and its placement corrects by measured
-  delta.** Both look like simplifications waiting to be undone, and both were
-  real bugs (see the comments in `client.js`).
+- **The mode menu's panel is `fixed`, opens upward from the icon, and
+  corrects its placement by measured delta.** All three look like
+  simplifications waiting to be undone, and all three were real bugs (see the
+  comments in `client.js`). It opens upward because its anchor is the composer
+  icon in the bottom row, where a downward panel lands past the bottom of the
+  window.
 - **The composer seat's hooks stay above the empty-draft early return.** A hook
   after a conditional return changes the hook count the moment the draft
   empties (a send clears it), React throws, and the slot error boundary

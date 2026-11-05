@@ -107,19 +107,22 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * How a dropdown panel is placed, copied from the host's own menu
-     * positioning: it opens 4px below its anchor, right-aligned to it, never
-     * closer than 12px to a viewport edge, and never taller than 360px before
-     * it scrolls.
+     * How the mode menu's panel is placed: right-aligned to its anchor, its
+     * bottom edge 4px ABOVE the anchor, never closer than 12px to a viewport
+     * edge, and never taller than 360px before it scrolls.
+     *
+     * The host's own menus open 4px BELOW their anchor. This one cannot: it
+     * hangs off the composer icon in the bottom row, where the space below is
+     * the window edge, so a downward panel put most of its rows past the
+     * bottom of the window.
      */
     const MENU_MARGIN = 12
     const MENU_GAP = 4
     const MENU_MAX_HEIGHT = 360
     /**
-     * How short a panel may get before it stops shrinking. A trigger sitting at
-     * the bottom edge has almost no room under it, and a panel squeezed to one
-     * row would be useless; below this the panel keeps this height and the
-     * placement clamp lifts it up over the trigger instead.
+     * How short a panel may get before it stops shrinking. The icon sits low,
+     * so the room above it decides the cap; a panel squeezed to one row would
+     * be useless, so it never goes below this before it scrolls instead.
      */
     const MENU_MIN_HEIGHT = 96
 
@@ -237,12 +240,12 @@ window.__ModuleLoader__.load({
       const menuRef = useRef(null)
 
       /**
-       * Place the panel the way the host places its own menus, then keep it
-       * there while the page moves.
+       * Place the panel above the icon, then keep it there while the page
+       * moves.
        *
-       * The host computes a viewport rectangle (right-aligned to the anchor,
-       * 4px below it, clamped to a 12px margin, capped so it never grows past
-       * the space it has). A plain-JS Client half cannot portal — `react-dom`
+       * The panel is right-aligned to the anchor, its bottom edge 4px above the
+       * anchor's top, clamped to a 12px margin, and capped so it never grows
+       * past the room it has. A plain-JS Client half cannot portal — `react-dom`
        * is not among the builtins it is given — and does not need one:
        * `position: fixed` gives the panel the viewport as its coordinate space.
        * It still measures where the panel already IS and corrects by the
@@ -262,19 +265,16 @@ window.__ModuleLoader__.load({
           // The VISIBLE viewport, not `window.innerWidth`: that one includes
           // the vertical scrollbar's strip, which no rectangle can ever reach.
           const viewportWidth = document.documentElement.clientWidth
-          const viewportHeight = document.documentElement.clientHeight
           const width = menu.offsetWidth
-          const room = Math.max(viewportHeight - rect.bottom - MENU_GAP - MENU_MARGIN, MENU_MIN_HEIGHT)
+          // The room ABOVE the icon, because the panel opens upward from it.
+          const room = Math.max(rect.top - MENU_GAP - MENU_MARGIN, MENU_MIN_HEIGHT)
           const maxHeight = Math.min(MENU_MAX_HEIGHT, room)
           const height = Math.min(menu.scrollHeight, maxHeight)
           const left = Math.min(
             Math.max(rect.right - width, MENU_MARGIN),
             Math.max(viewportWidth - width - MENU_MARGIN, MENU_MARGIN),
           )
-          const top = Math.min(
-            Math.max(rect.bottom + MENU_GAP, MENU_MARGIN),
-            Math.max(viewportHeight - height - MENU_MARGIN, MENU_MARGIN),
-          )
+          const top = Math.max(rect.top - MENU_GAP - height, MENU_MARGIN)
           // `left`/`top` are VIEWPORT coordinates; the inline pair is relative
           // to the panel's OFFSET PARENT, and that is not always the trigger.
           // So measure where the panel already is and move it by the delta.

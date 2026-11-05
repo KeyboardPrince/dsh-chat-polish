@@ -504,7 +504,7 @@ describe('polish layer menu', { skip }, () => {
   // The panel must be a field-for-field copy of the host's own menu: AGENTS
   // treats `position: fixed` and the measured-delta correction as a real-bug
   // guard, so both stay pinned here, not just the surface tokens.
-  it("wears the host's menu panel and corrects placement by the measured delta", async () => {
+  it("wears the host's menu panel, opens above the trigger, and corrects placement by the measured delta", async () => {
     const triggerRect = { left: 200, top: 700, right: 228, bottom: 728, width: 28, height: 28 }
     const icon = await mountIcon({
       draft: '帮我看看',
@@ -525,17 +525,18 @@ describe('polish layer menu', { skip }, () => {
     assert.ok(styleOf(icon.modeRows[0]).includes('min-height: 34px'), "the host menu item's height")
     assert.equal(
       icon.menuPanel.style.maxHeight,
-      '96px',
-      'a trigger at the bottom edge keeps the base minimum height instead of collapsing',
+      '360px',
+      'the cap is the room above the trigger, not the room below it',
     )
-    // The host target rect is right-aligned to the trigger (228 - 144 = 84) and
-    // 4px under it (728 + 4), clamped to the viewport; the panel's own inline
-    // offset must subtract what it measured, so the corrected viewport position
-    // is exactly that target (a naive `left = 84` would land at 89).
+    // The panel opens UPWARD from the composer icon: right-aligned to the
+    // trigger (228 - 144 = 84), its bottom edge 4px above the trigger's top, so
+    // its top is 700 - 4 - 200 = 496. The panel's own inline offset must
+    // subtract what it measured, so the corrected viewport position is exactly
+    // that target (a naive `left = 84` would land at 89).
     assert.equal(icon.menuPanel.style.left, '79px', 'the inline left subtracts the measured delta')
-    assert.equal(icon.menuPanel.style.top, '620px', 'the inline top subtracts the measured delta')
-    assert.equal(icon.menuPanel.getBoundingClientRect().left, 84, 'the corrected viewport left is the host target')
-    assert.equal(icon.menuPanel.getBoundingClientRect().top, 660, 'the corrected viewport top is the host target')
+    assert.equal(icon.menuPanel.style.top, '456px', 'the inline top subtracts the measured delta')
+    assert.equal(icon.menuPanel.getBoundingClientRect().left, 84, 'the corrected viewport left is the right-aligned target')
+    assert.equal(icon.menuPanel.getBoundingClientRect().top, 496, 'the corrected viewport top sits above the trigger')
     icon.unmountIcon()
   })
 
