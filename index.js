@@ -375,27 +375,33 @@ const POLISH_PASTE_RULE =
   'Pasted material — code, logs, stack traces, quotes, paths, URLs, IDs — stays exactly as pasted: same characters, same line breaks, same indentation. Rewrite only the user\'s own words around it and never retype, translate or reformat the paste.'
 
 /**
- * The router, stacked only in `auto`.
+ * The router, and the only description of the three layers that ships.
  *
  * `auto` does not carry a rewrite style of its own: it places the draft on one
- * of the three explicit layers and that layer's block does the work. The
- * thresholds are spelled out because small models follow a numbered route far
- * better than an abstract principle — and because the everyday middle case (an
- * ordinary task) used to fall back to the conservative layer, which is why a
- * short request stayed short.
+ * of the three layers and rewrites it that way. The thresholds are spelled out
+ * because small models follow a numbered route far better than an abstract
+ * principle — and because the everyday middle case (an ordinary task) used to
+ * fall back to the conservative layer, which is why a short request stayed
+ * short.
  *
- * A test round found what was left: rule 1's "one-line spoken request" swallowed
- * short drafts that do ask for work, so "改完跑一下测试确认没问题" — a result that
- * has to be run — came back with the conservative treatment, and the same
- * happened to a three-requirement draft. Both rules now key on what the draft
- * asks for rather than on its length.
+ * Three changes came out of test rounds against a real model, each one leaving
+ * the rule that fixed it:
+ *
+ *   - rule 1's "one-line spoken request" swallowed short drafts that do ask for
+ *     work ("改完跑一下测试确认没问题" is one line, and its result has to be run),
+ *     so the rules key on what the draft asks for rather than on its length;
+ *   - the layer is chosen IN THE HEAD. A reply that names the layer pollutes the
+ *     draft it was supposed to become, and the reply IS that draft;
+ *   - a draft that fits two layers takes the HIGHER one. The same draft landed on
+ *     standard and then expand on two consecutive calls, and the higher answer
+ *     was the useful one both times.
  */
 const POLISH_DISPATCH = [
-  'FIRST, decide which layer this draft needs, judging by what the result must satisfy and not by how short the draft is: a one-line draft that asks for work is still a task. Then rewrite it as that kind of text, in its own language:',
+  'FIRST, decide which layer this draft needs, IN YOUR HEAD ONLY and never in your reply: no layer name, no heading, no note about your choice. Judge by what the result must satisfy and not by how short the draft is: a one-line draft that asks for work is still a task. Then rewrite it as that kind of text, in its own language:',
   '1. CONSERVATIVE — prose written for a human, a question, or a request that wants an answer rather than work: restructure only, add nothing. Never answer a question and never invent a fact the draft is missing.',
   '2. STANDARD — an ordinary task, meaning an instruction with a concrete ask: restructure, and where it helps state the output form the result should take and where it should be placed. No robustness requirements.',
   '3. EXPAND — a task carrying two or more concrete requirements, or one whose result must be run or verified, however short the draft is: the standard treatment, plus the general quality requirements any competent engineer would ask for.',
-  'When it is unclear which layer fits, use the CONSERVATIVE layer.',
+  'When the draft fits two layers, take the HIGHER one. When it is still unclear which layer fits, take the CONSERVATIVE layer.',
 ].join('\n')
 
 /**
