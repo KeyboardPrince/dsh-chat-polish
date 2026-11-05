@@ -17,4 +17,6 @@
 !chat-polish/**
 !polish-modes/
 !polish-modes/**
+!polish-layers/
+!polish-layers/**
 !.gitignore
