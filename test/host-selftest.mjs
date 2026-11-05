@@ -439,8 +439,8 @@ describe('polish route', () => {
   // the real model showed why it is needed: given "日志留 30 天", the expand
   // layer added "超期日志自动清理" — a step the user never asked for, whose
   // effect is invisible in the draft and does not come back once it has run.
-  it('allows an added requirement but not an added action, in every layer', async () => {
-    for (const polishMode of ['auto', 'conservative', 'standard', 'expand']) {
+  it('allows an added requirement but not an added action, wherever requirements may be added', async () => {
+    for (const polishMode of ['auto', 'standard', 'expand']) {
       const model = fakeModel()
       const app = await boot({ model, state: { polishMode } })
       await postPolish(app.polishRoute(), { text: '写个脚本' })
@@ -449,6 +449,16 @@ describe('polish route', () => {
       assert.match(system, /deleting or expiring logs/, polishMode)
       app.teardown()
     }
+
+    const conservative = fakeModel()
+    const conservativeApp = await boot({ model: conservative, state: { polishMode: 'conservative' } })
+    await postPolish(conservativeApp.polishRoute(), { text: '写个脚本' })
+    assert.equal(
+      /adding an ACTION is not/.test(conservative.calls[0].system),
+      false,
+      'the conservative layer adds nothing, so a rule against adding is inert',
+    )
+    conservativeApp.teardown()
   })
 
   // 自动 is a router now, not a two-way note: the model has to place the draft

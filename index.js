@@ -651,8 +651,10 @@ const POLISH_LAYER_EXPAND = [
  * what this plugin is for. Only steps that act on data or a running system are
  * out, and only when the draft never asked for them.
  *
- * Stacked in every layer, `auto` included, because `auto` picks its layer at
- * rewrite time and can land on expand.
+ * Stacked wherever requirements may be added: `standard`, `expand`, and
+ * `auto`, which picks its layer at rewrite time and can land on expand. The
+ * conservative layer adds nothing, so the rule is inert there and is left out,
+ * the same way the missing-information line is.
  */
 const POLISH_NO_ACTIONS = [
   'Adding a REQUIREMENT is your job; adding an ACTION is not. Never add a step the draft never asked for that acts on data or a running system: deleting or expiring logs, clearing or rewriting rows, overwriting files, changing live settings, deploying or restarting anything.',
@@ -711,7 +713,9 @@ function polishSystemPrompt(mode, attachments = false) {
   // information, and telling the assistant "ask me" next to a screenshot that
   // answers it would be wrong.
   if (mode !== 'conservative' && attachments !== true) blocks.push(POLISH_MISSING_INFO)
-  blocks.push(POLISH_NO_ACTIONS)
+  // Same reason as the missing-information line: a layer that adds nothing
+  // has nothing to be stopped from adding.
+  if (mode !== 'conservative') blocks.push(POLISH_NO_ACTIONS)
   blocks.push(POLISH_DEAI)
   blocks.push(POLISH_SELF_CHECK)
   return blocks.join('\n\n')
