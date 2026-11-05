@@ -242,9 +242,11 @@ describe('polish route', () => {
     assert.match(system, /no layer name, no heading, no note about your choice/)
     assert.match(system, /fits two layers, take the HIGHER one/)
     assert.match(system, /YOUR REPLY IS THE NEW DRAFT/)
+    assert.match(system, /compare the draft and your reply statement by statement/)
+    assert.match(system, /Fix only the parts that fail one of these three/)
     // The contract is the LAST block: a model uses the end of its context best.
     assert.ok(
-      system.indexOf('YOUR REPLY IS THE NEW DRAFT') > system.indexOf('Before you output, check your own result'),
+      system.indexOf('YOUR REPLY IS THE NEW DRAFT') > system.indexOf('Before you finish, compare the draft'),
       'the output contract comes after the checklist',
     )
     assert.match(system, /Adding a REQUIREMENT is your job; adding an ACTION is not/)

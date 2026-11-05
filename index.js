@@ -452,17 +452,22 @@ const POLISH_DEAI = [
 /**
  * The pre-delivery checklist.
  *
- * Weak models cannot execute an abstract principle ("be faithful"), but they
- * do execute a numbered check with yes/no answers. The last item is deliberately
- * generic so the de-AI block can be added without rewriting the list.
+ * Weak models cannot execute an abstract principle ("be faithful"), but they do
+ * execute a short numbered check. Three assertions rather than five questions,
+ * and the repair is scoped to what failed: a checklist that ends in "fix it
+ * once" is an invitation to rewrite text that was already right, and this call
+ * has no second reader to catch the damage.
+ *
+ * The label/preamble item and the filler item are gone from here. The output
+ * contract and the de-AI block own those, and what is left is the one thing
+ * neither of them can check: whether the draft's own content survived.
  */
 const POLISH_SELF_CHECK = [
-  'Before you output, check your own result; if any answer is yes, fix it once:',
-  '1. Added a fact, number, name, path, version or requirement not in the draft?',
-  '2. Dropped a sentence, negation, condition, range, time or attribution?',
-  '3. Output a label, preamble, explanation, question of mine, or markdown the draft lacked?',
-  '4. Changed any pasted block, character for character?',
-  '5. Left empty phrasing or AI-flavoured filler?',
+  'Before you finish, compare the draft and your reply statement by statement and make sure all three hold:',
+  '1. Every fact, number, name, path, version, condition and negation in the draft is still in the reply, unchanged.',
+  '2. Nothing in the reply is absent from the draft, apart from wording the layer allows you to add.',
+  '3. Every pasted block is identical, character by character.',
+  'Fix only the parts that fail one of these three. Change nothing else.',
 ].join('\n')
 
 /**
