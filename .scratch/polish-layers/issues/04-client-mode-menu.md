@@ -1,6 +1,6 @@
 # 工单04：客户端右键换档菜单
 
-Status: ready-for-agent
+Status: resolved
 Effort: polish-layers
 Spec: `.scratch/polish-layers/spec.md`
 Blocked by: 02, 03

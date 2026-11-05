@@ -1,6 +1,6 @@
 # 工单01：主机侧新增「标准」档与三路自动分派
 
-Status: ready-for-agent
+Status: resolved
 Effort: polish-layers
 Spec: `.scratch/polish-layers/spec.md`
 

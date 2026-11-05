@@ -1,8 +1,8 @@
 # dsh-chat-polish
 
-A Harness bundle that puts an **AI 润色** button in the chat composer and gives
-it a small Settings page. It is the polish half of `dsh-prompt-editor`, split
-out so the two can be installed, versioned and removed independently.
+A Harness bundle that puts an **AI 润色** button in the chat composer. It is the
+polish half of `dsh-prompt-editor`, split out so the two can be installed,
+versioned and removed independently.
 
 ## What it does
 
@@ -20,23 +20,31 @@ out so the two can be installed, versioned and removed independently.
   pre-polish text until the next edit. Drafts over 8000 characters are refused
   with a notice, and a failure surfaces as an error notice with the draft
   untouched.
-- **Three polish modes.** The magic-wand button follows one of three modes,
-  stored in the settings file as `polishMode` (default `auto`). `auto` first
-  decides what the draft is — an instruction, a question, or prose written for a
-  human — then rewrites it that way, and picks a mode itself. `conservative` only
-  restructures: it completes references, fixes grammar, but adds no requirements,
-  facts or sentences. `expand` may add the general quality requirements any
-  competent engineer would ask for (output format, edge cases, how the result
-  will be verified), but never invents specifics such as file names, versions,
-  paths or numbers, and never decides something that belongs to the user.
-  Every mode keeps pasted code, logs and quotes byte-for-byte, strips
-  AI-flavoured phrasing (a word list and the sentence shapes that actually read
-  as machine-written, distilled from the MIT-licensed Humanizer-zh skill), and
-  checks its own result against a fixed list before answering. When `expand` is
-  in play and the draft leaves out something the task cannot run without, it
-  does not guess: it ends the draft with one short line asking the assistant to
-  confirm the gap — dropped when the draft carries attachments, since the
-  attachment may already answer it.
+- **Four polish modes, picked from the icon's menu.** A right click on the
+  magic-wand icon — or the Menu key, or Shift+F10 — opens a menu listing `auto`,
+  `conservative`, `standard` and `expand`, with the current one checked; a left
+  click is still the polish. The choice is stored as `polishMode` (default
+  `auto`) and the next click uses it. `auto` first decides what the draft is —
+  an instruction, a question, or prose written for a human — then rewrites it
+  that way: prose, questions and one-line spoken requests get `conservative`, an
+  ordinary task gets `standard`, and a task with two or more concrete
+  requirements, or one whose result must be run or verified, gets `expand`.
+  `conservative` only restructures: it completes references, fixes grammar, but
+  adds no requirements, facts or sentences. `standard` restructures the same way
+  and may also pin down the output form — the format the result should take and
+  where it should go — but adds no robustness requirements: no edge cases, no
+  error handling, no verification. `expand` may add those general quality
+  requirements any competent engineer would ask for. No layer invents specifics
+  such as file names, versions, paths or numbers, and none makes a choice that
+  belongs to the user. Every mode keeps pasted code, logs and quotes
+  byte-for-byte, strips AI-flavoured phrasing (a word list and the sentence
+  shapes that actually read as machine-written, distilled from the MIT-licensed
+  Humanizer-zh skill), and checks its own result against a fixed list before
+  answering. When `standard` or `expand` is in play — including `auto` when it
+  routes there — and the draft leaves out something the task cannot run without,
+  it does not guess: it ends the draft with one short line asking the assistant
+  to confirm the gap; that line is dropped when the draft carries attachments,
+  since the attachment may already answer it.
 - **It never touches the system prompt.** No section is registered and no
   assembly is read; the only model call this plugin makes is the one a click
   asks for.
@@ -47,10 +55,11 @@ out so the two can be installed, versioned and removed independently.
 $DSH_HOME/dsh-chat-polish/settings.json
 ```
 
-`{ "polishEnabled": boolean, "polishMode": "auto" | "conservative" | "expand" }`,
-written atomically. An unrecognized `polishMode` reads as `auto` rather than
-failing the plugin, and a save that omits the field keeps the stored value, so a
-stale Settings page cannot reset it by accident.
+The polish mode is the only remembered setting:
+`{ "polishMode": "auto" | "conservative" | "standard" | "expand" }`, written
+atomically. It is chosen from the magic-wand icon's menu. An unrecognized
+`polishMode` reads as `auto` rather than failing the plugin, and a save that
+omits the field keeps the stored value.
 
 Writes are serialized and each write uses its own temporary file, so two
 overlapping saves cannot interleave into a corrupt file. Hand edits to this file
@@ -65,7 +74,7 @@ plugin, because two writers on one settings file was a corruption path once.
 | File | Role |
 |---|---|
 | `index.js` | Host: the state and polish routes, the polish rule sets, and the model-call core |
-| `client.js` | Client: the composer seat, the Settings page, and the locale dictionaries |
+| `client.js` | Client: the composer seat, the icon's mode menu, and the locale dictionaries |
 | `cordis.patch.yml` | Inserts the single Host row; no section, so no `order` |
 | `locale/en.json`, `locale/zh.json` | Display metadata (title/description) |
 | `icon.svg` | Plugin Manager card icon |

@@ -1,6 +1,6 @@
 # 工单02：状态只保留档位，去掉「显示／隐藏」字段
 
-Status: ready-for-agent
+Status: resolved
 Effort: polish-layers
 Spec: `.scratch/polish-layers/spec.md`
 Blocked by: 01

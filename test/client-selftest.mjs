@@ -2,20 +2,20 @@
  * dsh-chat-polish — Client half behaviour test.
  *
  * Loads the REAL client.js through a stub `window.__ModuleLoader__` and the
- * REAL React, then exercises both surfaces it registers: the Settings page
- * (two preferences and one save) and the composer seat (the magic-wand button
- * and its undo). The risks worth catching here are component-lifetime ones
- * that only appear on a re-render — hook order across an empty draft, the
- * undo offer dying on the next edit, an abort reaching the in-flight request —
- * which is exactly what a pure-module test cannot see.
+ * REAL React, then exercises the one surface it registers: the composer seat
+ * (the magic-wand button and its undo). The risks worth catching here are
+ * component-lifetime ones that only appear on a re-render — hook order across
+ * an empty draft, the undo offer dying on the next edit, an abort reaching the
+ * in-flight request — which is exactly what a pure-module test cannot see.
  *
  * WHAT THE STUB HAS TO HONOUR:
  *
  *   - `load({ id, factory })` runs the factory with a `require` table supplying
  *     React. client.js imports nothing else from the module table.
  *   - The plugin object declares `inject: ['slots', 'locale']` and registers
- *     both surfaces inside `apply`; the stubs record what was registered so the
- *     test can render the recorded components.
+ *     the composer seat inside `apply`; the stubs record what was registered so
+ *     the test can render the recorded component. A settings-page registration
+ *     is a failure, not a fixture.
  *   - `t` arrives as a plain prop; the stub renders with the plugin's own zh
  *     dictionary so the assertions read the copy the user actually sees.
  *
@@ -59,8 +59,8 @@ const skip = deps === null
 /** act() from the shared dependency load, for direct use inside test bodies. */
 const { act } = deps ?? {}
 
-const STATE_ROUTE = 'api/dsh-chat-polish.state'
 const POLISH_ROUTE = 'api/dsh-chat-polish.polish'
+const STATE_ROUTE = 'api/dsh-chat-polish.state'
 
 function jsonResponse(body, status = 200) {
   return {
@@ -75,19 +75,21 @@ function jsonResponse(body, status = 200) {
 const styleOf = (element) => element.getAttribute('style') ?? ''
 
 /**
- * Load client.js into a fresh jsdom, apply it, and render the Settings page.
+ * Load client.js into a fresh jsdom, apply it, and keep the result.
  *
- * Everything the tests need hangs off the returned object: the rendered
- * container, the requests the stubbed fetch saw, the recorded slot
- * registrations (the composer seat is rendered from one of them), and the
- * notice store the seat's notify writes into.
+ * This mounts no page: the settings page is gone, and the composer seat is
+ * mounted separately by `mountIcon` from the registration recorded here.
+ * Everything the tests need hangs off the returned object: the requests the
+ * stubbed fetch saw, the recorded slot registrations (the composer seat is
+ * rendered from one of them), and the notice store the seat's notify writes
+ * into. Applying asserts that no settings-page entry was registered.
  */
-async function mountPage({ initial = {}, fetchImpl } = {}) {
-  const { React, createRoot, act, JSDOM } = deps
+async function loadClient({ fetchImpl } = {}) {
+  const { React, act, JSDOM } = deps
 
   // A fresh DOM per mount: these tests are about lifetime, and a shared
   // document would let a previous test's tree leak into the next.
-  const dom = new JSDOM('<!doctype html><div id="root"></div>', { pretendToBeVisual: true })
+  const dom = new JSDOM('<!doctype html>', { pretendToBeVisual: true })
   globalThis.window = dom.window
   globalThis.document = dom.window.document
 
@@ -109,7 +111,7 @@ async function mountPage({ initial = {}, fetchImpl } = {}) {
   dom.window.HTMLElement.prototype.detachEvent ??= () => {}
 
   const requests = []
-  const state = { polishEnabled: true, polishMode: 'auto', ...initial }
+  const state = { polishMode: 'auto' }
 
   globalThis.fetch = (url, options) => {
     requests.push({ url: String(url), options })
@@ -119,7 +121,7 @@ async function mountPage({ initial = {}, fetchImpl } = {}) {
       return Promise.resolve(jsonResponse({ ok: true, state }))
     }
     return Promise.resolve(
-      jsonResponse({ ok: true, state, meta: { maxChars: 8000, modes: ['auto', 'conservative', 'expand'] } }),
+      jsonResponse({ ok: true, state, meta: { maxChars: 8000, modes: ['auto', 'conservative', 'standard', 'expand'] } }),
     )
   }
 
@@ -213,23 +215,20 @@ async function mountPage({ initial = {}, fetchImpl } = {}) {
 
   assert.equal(
     registeredSections.filter((entry) => entry.spec.name === 'settings.section').length,
-    1,
-    'expected exactly one settings section',
+    0,
+    'the plugin must not register a settings page',
   )
   assert.equal(
     registeredSections.filter((entry) => entry.spec.name === 'conversation.input.right').length,
     1,
     'expected exactly one composer seat',
   )
-  const settingsIndex = registeredSections.findIndex((entry) => entry.spec.name === 'settings.section')
-  const seatIndex = registeredSections.findIndex((entry) => entry.spec.name === 'conversation.input.right')
-  const { Component } = registeredSections[settingsIndex]
+  const seatSpec = registeredSections.find((entry) => entry.spec.name === 'conversation.input.right').spec
 
   // The seat's notify routes through the conversation service's id-addressed
   // shell face, survives a dead session, and — the regression this pins —
   // never touches a `scope` argument: slots.inject callbacks receive none.
   {
-    const seatSpec = registeredSections[seatIndex].spec
     const routed = seatSpec.inject('session-1')
     assert.equal(typeof routed.notify, 'function', 'inject(sessionId) must provide notify')
     routed.notify('error', '润色失败')
@@ -238,8 +237,6 @@ async function mountPage({ initial = {}, fetchImpl } = {}) {
     assert.equal(notified.length, 1, 'a dead session must not throw out of notify')
   }
 
-  const container = dom.window.document.getElementById('root')
-  const root = createRoot(container)
   const t = (key, values) => {
     const dict = locale._dicts['dsh-chat-polish:zh'] ?? {}
     const raw = dict[key] ?? key
@@ -253,40 +250,7 @@ async function mountPage({ initial = {}, fetchImpl } = {}) {
     })
   }
 
-  const render = () =>
-    act(() => {
-      root.render(React.createElement(Component, { t, close: () => {} }))
-    })
-
-  render()
-  await flush()
-
-  return {
-    dom,
-    container,
-    requests,
-    state,
-    registeredSections,
-    noticeStores,
-    flush,
-    t,
-    /** Click a button by its visible label. */
-    async click(label) {
-      const button = [...container.querySelectorAll('button')].find(
-        (b) => b.textContent === label,
-      )
-      assert.ok(button, `no button labelled ${label}`)
-      await act(async () => {
-        button.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
-      })
-    },
-    async pressKey(key) {
-      await act(async () => {
-        dom.window.document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, bubbles: true }))
-      })
-    },
-    unmount: () => act(() => root.unmount()),
-  }
+  return { dom, requests, state, registeredSections, noticeStores, flush, t }
 }
 
 /**
@@ -295,6 +259,11 @@ async function mountPage({ initial = {}, fetchImpl } = {}) {
  * `modelSelection` is what the real `useProjection('modelSelection')` delivers:
  * the projection VIEW `{ lastUsed, next }`, NOT the unwrapped selection — the
  * component must unwrap `next ?? lastUsed` itself.
+ *
+ * `placement` overlays a deterministic layout on jsdom (which reports zero
+ * rects and zero box sizes), and the harness always makes the panel's measured
+ * position reflect its own inline offset — without that, the panel's per-frame
+ * placement re-run never reaches a fixed point under jsdom and the suite spins.
  */
 async function mountIcon({
   draft = '',
@@ -302,23 +271,68 @@ async function mountIcon({
   refuseInsert = false,
   fetchImpl,
   attachments = [],
-  polishEnabled = true,
+  placement = {},
 } = {}) {
-  const base = await mountPage({
-    initial: { polishEnabled },
-    fetchImpl: fetchImpl ?? ((url) => Promise.resolve(
-      String(url).includes('.state')
-        ? jsonResponse({ ok: true, state: { polishEnabled, polishMode: 'auto' } })
-        : jsonResponse({ ok: true }),
-    )),
+  const base = await loadClient({
+    fetchImpl: fetchImpl ?? (() => Promise.resolve(jsonResponse({ ok: true }))),
   })
   const entry = base.registeredSections.find((e) => e.spec.name === 'conversation.input.right')
   const Seat = entry.Component
 
-  // A SIBLING container: mountPage already has a React root on its own
-  // container, and two roots on one node corrupt both trees.
+  // The seat gets its own container: loadClient leaves the jsdom document
+  // empty, so this is the only React tree in it.
   const iconContainer = base.dom.window.document.createElement('div')
   base.dom.window.document.body.appendChild(iconContainer)
+
+  // jsdom has no layout engine, so left unstubbed every rect is zero and the
+  // panel's measured position never reflects the inline offset the placement
+  // re-run just set — the per-frame correction then never reaches a fixed point.
+  // So the panel always reports its own size AND its current viewport position
+  // derived from its inline left/top, the way a real offset parent would;
+  // `placement` overlays the trigger rect and the measured offset.
+  {
+    const {
+      triggerRect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+      panelOffsetX = 0,
+      panelOffsetY = 0,
+      panelWidth = 144,
+      panelScrollHeight = 200,
+    } = placement
+    const proto = base.dom.window.HTMLElement.prototype
+    proto.getBoundingClientRect = function getBoundingClientRect() {
+      if (this.getAttribute?.('role') === 'menu') {
+        const left = (Number.parseFloat(this.style.left) || 0) + panelOffsetX
+        const top = (Number.parseFloat(this.style.top) || 0) + panelOffsetY
+        return {
+          x: left,
+          y: top,
+          left,
+          top,
+          right: left + panelWidth,
+          bottom: top + panelScrollHeight,
+          width: panelWidth,
+          height: panelScrollHeight,
+          toJSON() {},
+        }
+      }
+      if (this.getAttribute?.('aria-haspopup') === 'menu') {
+        return { ...triggerRect, x: triggerRect.left, y: triggerRect.top, toJSON() {} }
+      }
+      return { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() {} }
+    }
+    Object.defineProperty(proto, 'offsetWidth', {
+      configurable: true,
+      get() {
+        return this.getAttribute?.('role') === 'menu' ? panelWidth : 0
+      },
+    })
+    Object.defineProperty(proto, 'scrollHeight', {
+      configurable: true,
+      get() {
+        return this.getAttribute?.('role') === 'menu' ? panelScrollHeight : 0
+      },
+    })
+  }
 
   // A minimal input store shaped like the real one: a CACHED snapshot
   // (useSyncExternalStore requires a stable identity between reads), a
@@ -388,7 +402,9 @@ async function mountIcon({
     applied,
     insertCalls,
     setDraftCalls,
-    setDraft: (text) => update(text),
+    // act-wrapped so a test that edits the draft does not trip React's
+    // outside-act warning (the store notifies synchronously).
+    setDraft: (text) => deps.act(() => update(text)),
     get draftNow() {
       return snapshot.draft
     },
@@ -411,140 +427,334 @@ async function mountIcon({
       deps.act(async () => {
         icon.undoButton.dispatchEvent(new base.dom.window.MouseEvent('click', { bubbles: true }))
       }),
+    // The layer menu the polish icon owns. `contextmenu`, the Menu key and
+    // Shift+F10 are the three ways in; the panel is the role="menu" box the
+    // seat renders once it is open.
+    get menuPanel() {
+      return iconContainer.querySelector('[role="menu"]')
+    },
+    get modeRows() {
+      return [...iconContainer.querySelectorAll('[role="menuitemradio"]')]
+    },
+    modeRow: (label) =>
+      [...iconContainer.querySelectorAll('[role="menuitemradio"]')].find(
+        (row) => row.textContent === label,
+      ) ?? null,
+    openMenu: () =>
+      deps.act(() => {
+        icon.polishButton.dispatchEvent(
+          new base.dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }),
+        )
+      }),
+    openMenuByKey: (init) =>
+      deps.act(() => {
+        icon.polishButton.dispatchEvent(
+          new base.dom.window.KeyboardEvent('keydown', { bubbles: true, ...init }),
+        )
+      }),
+    pressKey: (target, init) =>
+      deps.act(() => {
+        target.dispatchEvent(new base.dom.window.KeyboardEvent('keydown', { bubbles: true, ...init }))
+      }),
+    pressOutside: () =>
+      deps.act(() => {
+        base.dom.window.document.body.dispatchEvent(
+          new base.dom.window.MouseEvent('pointerdown', { bubbles: true }),
+        )
+      }),
+    clickMode: (label) =>
+      deps.act(async () => {
+        icon.modeRow(label).dispatchEvent(new base.dom.window.MouseEvent('click', { bubbles: true }))
+      }),
     unmountIcon: () => deps.act(() => root.unmount()),
   }
   return icon
 }
 
-describe('settings page', { skip }, () => {
-  it('loads the two settings from the state route', async () => {
-    const page = await mountPage({ initial: { polishEnabled: false, polishMode: 'expand' } })
-    const track = page.container.querySelector('[role="switch"]')
-    assert.equal(track.getAttribute('aria-checked'), 'false')
-    assert.match(page.container.querySelector('#dsh-chat-polish-polish-mode').textContent, /扩写/)
-    assert.match(page.container.textContent, /识别内容类型,并选择合适的润色力度|补充通用质量要求/)
-    page.unmount()
-  })
-
-  it('saves both choices in one POST', async () => {
-    const page = await mountPage()
-    const track = page.container.querySelector('[role="switch"]')
-    await act(async () => track.dispatchEvent(new page.dom.window.MouseEvent('click', { bubbles: true })))
-    assert.equal(track.getAttribute('aria-checked'), 'false')
-
-    const trigger = page.container.querySelector('#dsh-chat-polish-polish-mode')
-    await act(async () => trigger.dispatchEvent(new page.dom.window.MouseEvent('click', { bubbles: true })))
-    const options = [...page.container.querySelectorAll('[role="menuitemradio"]')]
+describe('plugin registration', { skip }, () => {
+  it('registers only the composer seat, never a settings page', async () => {
+    const base = await loadClient()
     assert.deepEqual(
-      options.map((option) => option.textContent.replace(/[^\u4e00-\u9fa5]/g, '')),
-      ['自动', '保守', '扩写'],
+      base.registeredSections.map((entry) => entry.spec.name),
+      ['conversation.input.right'],
+      "the composer seat is the plugin's only surface",
     )
-    await act(async () => options[2].dispatchEvent(new page.dom.window.MouseEvent('click', { bubbles: true })))
+  })
+})
 
-    await page.click('保存润色设置')
-    await page.flush()
-    const body = JSON.parse(page.requests.find((request) => request.options?.method === 'POST').options.body)
-    assert.deepEqual(body, { polishEnabled: false, polishMode: 'expand' })
-    assert.match(page.container.textContent, /润色设置已保存。/)
-    page.unmount()
+describe('polish layer menu', { skip }, () => {
+  it('opens on right click with the four layers and the current one checked', async () => {
+    const icon = await mountIcon({ draft: '帮我看看' })
+    assert.equal(icon.menuPanel ?? null, null, 'the menu is closed until asked for')
+    await icon.openMenu()
+    await icon.flush()
+    assert.ok(icon.menuPanel, 'a right click on the polish icon opens the layer menu')
+    assert.deepEqual(
+      icon.modeRows.map((row) => row.textContent),
+      ['自动', '保守', '标准', '扩写'],
+    )
+    assert.deepEqual(
+      icon.modeRows.map((row) => row.getAttribute('aria-checked')),
+      ['true', 'false', 'false', 'false'],
+      '自动 is the stored default and carries the check',
+    )
+    icon.unmountIcon()
   })
 
-  it('offers the host dropdown, down to its own check mark', async () => {
-    const page = await mountPage()
-    const trigger = page.container.querySelector('#dsh-chat-polish-polish-mode')
-    const triggerStyle = styleOf(trigger)
-    assert.ok(triggerStyle.includes('height: 36px'), "the host's 36-high selector")
-    assert.ok(triggerStyle.includes('border: 0px'), "the host's trigger carries no border")
-    assert.ok(triggerStyle.includes('border-radius: var(--dsw-radius-md)'), "the host's medium radius")
+  // The panel must be a field-for-field copy of the host's own menu: AGENTS
+  // treats `position: fixed` and the measured-delta correction as a real-bug
+  // guard, so both stay pinned here, not just the surface tokens.
+  it("wears the host's menu panel and corrects placement by the measured delta", async () => {
+    const triggerRect = { left: 200, top: 700, right: 228, bottom: 728, width: 28, height: 28 }
+    const icon = await mountIcon({
+      draft: '帮我看看',
+      // The panel is measured 5px right and 40px below where its inline
+      // left/top put it, as a non-viewport offset parent would.
+      placement: { triggerRect, panelOffsetX: 5, panelOffsetY: 40, panelWidth: 144, panelScrollHeight: 200 },
+    })
+    await icon.openMenu()
+    await icon.flush()
+    const style = styleOf(icon.menuPanel)
+    assert.ok(style.includes('position: fixed'), 'the panel is viewport-placed, not clipped by the composer row')
+    assert.ok(style.includes('background: var(--dsw-menu-surface-fill'), "the host's menu fill")
+    assert.ok(style.includes('border-radius: var(--dsw-radius-lg)'), "the host's large radius")
     assert.ok(
-      triggerStyle.includes('background: var(--dsw-alias-bg-module-platform)'),
-      "the host's filled platform surface",
-    )
-
-    await act(async () => trigger.dispatchEvent(new page.dom.window.MouseEvent('click', { bubbles: true })))
-    const menu = page.container.querySelector('[role="menu"]')
-    assert.ok(menu, 'the trigger opens a panel')
-    const panelStyle = styleOf(menu)
-    assert.ok(panelStyle.includes('position: fixed'), 'the panel is viewport-placed, not clipped by the column')
-    assert.ok(panelStyle.includes('background: var(--dsw-menu-surface-fill'))
-    assert.ok(panelStyle.includes('border-radius: var(--dsw-radius-lg)'))
-    assert.ok(
-      panelStyle.includes('--dsw-elevation-stroke-color: var(--dsw-alias-border-l3)'),
+      style.includes('--dsw-elevation-stroke-color: var(--dsw-alias-border-l3)'),
       "the panel's hairline takes the host's dark-theme override",
     )
+    assert.ok(styleOf(icon.modeRows[0]).includes('min-height: 34px'), "the host menu item's height")
     assert.equal(
-      page.container.querySelector('select#dsh-chat-polish-polish-mode'),
-      null,
-      'the mode is not a native select: the platform draws that popup',
+      icon.menuPanel.style.maxHeight,
+      '96px',
+      'a trigger at the bottom edge keeps the base minimum height instead of collapsing',
     )
-    const items = [...menu.querySelectorAll('[role="menuitemradio"]')]
-    assert.equal(items[0].getAttribute('aria-checked'), 'true')
-    assert.ok(styleOf(items[0]).includes('min-height: 34px'), "the host menu item's height")
-
-    // Escape closes and hands focus back to the trigger.
-    await act(async () => {
-      page.dom.window.document.dispatchEvent(new page.dom.window.KeyboardEvent('keydown', { key: 'Escape' }))
-    })
-    assert.equal(page.container.querySelector('[role="menu"]'), null)
-    assert.equal(page.dom.window.document.activeElement, trigger)
-    page.unmount()
+    // The host target rect is right-aligned to the trigger (228 - 144 = 84) and
+    // 4px under it (728 + 4), clamped to the viewport; the panel's own inline
+    // offset must subtract what it measured, so the corrected viewport position
+    // is exactly that target (a naive `left = 84` would land at 89).
+    assert.equal(icon.menuPanel.style.left, '79px', 'the inline left subtracts the measured delta')
+    assert.equal(icon.menuPanel.style.top, '620px', 'the inline top subtracts the measured delta')
+    assert.equal(icon.menuPanel.getBoundingClientRect().left, 84, 'the corrected viewport left is the host target')
+    assert.equal(icon.menuPanel.getBoundingClientRect().top, 660, 'the corrected viewport top is the host target')
+    icon.unmountIcon()
   })
 
-  it('copies the host switch, including its focus offset and thumb transition', async () => {
-    const page = await mountPage()
-    const track = page.container.querySelector('[role="switch"]')
-    const knob = track.querySelector('span')
-    assert.ok(styleOf(track).includes('outline-offset: 2px'), "the switch's focus offset")
-    assert.equal(styleOf(track).includes('transition'), false, 'the host track has no transition')
-    assert.ok(styleOf(knob).includes('transition: transform .12s ease'), "the host thumb's transition")
-    page.unmount()
+  it('opens with the Menu key and with Shift+F10', async () => {
+    const icon = await mountIcon({ draft: '帮我看看' })
+    await icon.openMenuByKey({ key: 'ContextMenu' })
+    await icon.flush()
+    assert.ok(icon.menuPanel, 'the dedicated Menu key opens the layer menu')
+    await icon.pressOutside()
+    await icon.flush()
+    await icon.openMenuByKey({ key: 'F10', shiftKey: true })
+    await icon.flush()
+    assert.ok(icon.menuPanel, 'Shift+F10 opens the same menu')
+    icon.unmountIcon()
   })
 
-  it('says so when the saved settings cannot be read', async () => {
-    const page = await mountPage({
-      fetchImpl: () => Promise.resolve(jsonResponse({ ok: false }, 500)),
+  it('checks the layer the state route remembered across reloads', async () => {
+    const icon = await mountIcon({
+      draft: '帮我看看',
+      fetchImpl: (url) =>
+        String(url).endsWith(STATE_ROUTE)
+          ? Promise.resolve(jsonResponse({ ok: true, state: { polishMode: 'expand' } }))
+          : Promise.resolve(jsonResponse({ ok: true })),
     })
-    await page.flush()
-    assert.match(page.container.textContent, /读取已保存的润色设置失败。/)
-    page.unmount()
+    await icon.openMenu()
+    await icon.flush()
+    assert.deepEqual(
+      icon.modeRows.map((row) => row.getAttribute('aria-checked')),
+      ['false', 'false', 'false', 'true'],
+      'the stored layer carries the check, not the default',
+    )
+    icon.unmountIcon()
   })
 
-  it('reports a rejected save without losing the choice on screen', async () => {
-    const page = await mountPage({
-      fetchImpl: (url, options) =>
-        options?.method === 'POST'
-          ? Promise.resolve(jsonResponse({ ok: false, code: 'bad-request', message: 'nope' }, 400))
-          : Promise.resolve(jsonResponse({ ok: true, state: { polishEnabled: true, polishMode: 'auto' } })),
+  it('falls back to 自动 for a stored layer this build does not know', async () => {
+    const icon = await mountIcon({
+      draft: '帮我看看',
+      fetchImpl: (url) =>
+        String(url).endsWith(STATE_ROUTE)
+          ? Promise.resolve(jsonResponse({ ok: true, state: { polishMode: 'bogus' } }))
+          : Promise.resolve(jsonResponse({ ok: true })),
     })
-    const track = page.container.querySelector('[role="switch"]')
-    await act(async () => track.dispatchEvent(new page.dom.window.MouseEvent('click', { bubbles: true })))
-    await page.click('保存润色设置')
-    await page.flush()
-    assert.match(page.container.textContent, /保存润色设置失败。 nope/)
-    assert.equal(page.container.querySelector('[role="switch"]').getAttribute('aria-checked'), 'false')
-    page.unmount()
+    await icon.openMenu()
+    await icon.flush()
+    assert.equal(icon.modeRows[0].getAttribute('aria-checked'), 'true')
+    icon.unmountIcon()
+  })
+
+  it('writes the picked layer, moves the check and returns focus to the icon', async () => {
+    const writes = []
+    const icon = await mountIcon({
+      draft: '帮我看看',
+      fetchImpl: (url, options) => {
+        if (String(url).endsWith(STATE_ROUTE) && options?.method === 'POST') {
+          const body = JSON.parse(options.body)
+          writes.push(body)
+          return Promise.resolve(jsonResponse({ ok: true, state: body }))
+        }
+        return Promise.resolve(jsonResponse({ ok: true }))
+      },
+    })
+    await icon.openMenu()
+    await icon.flush()
+    await icon.clickMode('标准')
+    await icon.flush()
+    assert.deepEqual(writes, [{ polishMode: 'standard' }], 'the pick is persisted through the state route')
+    assert.equal(icon.menuPanel ?? null, null, 'picking a layer closes the menu')
+    assert.equal(
+      icon.dom.window.document.activeElement,
+      icon.polishButton,
+      'focus comes back to the icon',
+    )
+    await icon.openMenu()
+    await icon.flush()
+    assert.deepEqual(
+      icon.modeRows.map((row) => row.getAttribute('aria-checked')),
+      ['false', 'false', 'true', 'false'],
+      'the check moved to the picked layer',
+    )
+    icon.unmountIcon()
+  })
+
+  // A fire-and-forget pick could leave the check on a layer the Host never
+  // stored (spec user stories 6 and 9), so the write is awaited and a failure
+  // keeps the previous check and says so.
+  it('keeps the previous check and reports a rejected layer write', async () => {
+    const writes = []
+    const icon = await mountIcon({
+      draft: '帮我看看',
+      fetchImpl: (url, options) => {
+        if (String(url).endsWith(STATE_ROUTE) && options?.method === 'POST') {
+          writes.push(JSON.parse(options.body))
+          return Promise.resolve(jsonResponse({ ok: false, code: 'bad-request', message: 'nope' }, 400))
+        }
+        return Promise.resolve(jsonResponse({ ok: true, state: { polishMode: 'auto' } }))
+      },
+    })
+    await icon.openMenu()
+    await icon.flush()
+    await icon.clickMode('标准')
+    await icon.flush()
+    assert.deepEqual(writes, [{ polishMode: 'standard' }], 'the pick still goes through the state route')
+    assert.equal(icon.menuPanel ?? null, null, 'the menu closes either way')
+    assert.deepEqual(
+      icon.notices.at(-1),
+      { level: 'error', text: '换档失败,还是原来的档。' },
+      'a failed save is visible instead of swallowed',
+    )
+    await icon.openMenu()
+    await icon.flush()
+    assert.deepEqual(
+      icon.modeRows.map((row) => row.getAttribute('aria-checked')),
+      ['true', 'false', 'false', 'false'],
+      'the check stays on the layer the Host actually stored',
+    )
+    icon.unmountIcon()
+  })
+
+  it('closes on Escape and hands focus back to the icon', async () => {
+    const icon = await mountIcon({ draft: '帮我看看' })
+    await icon.openMenu()
+    await icon.flush()
+    assert.equal(
+      icon.dom.window.document.activeElement,
+      icon.modeRows[0],
+      'opening lands focus on the row that is already chosen',
+    )
+    await icon.pressKey(icon.dom.window.document.activeElement, { key: 'Escape' })
+    await icon.flush()
+    assert.equal(icon.menuPanel ?? null, null)
+    assert.equal(icon.dom.window.document.activeElement, icon.polishButton)
+    icon.unmountIcon()
+  })
+
+  it('closes on a press outside the panel', async () => {
+    const icon = await mountIcon({ draft: '帮我看看' })
+    await icon.openMenu()
+    await icon.flush()
+    assert.ok(icon.menuPanel)
+    await icon.pressOutside()
+    await icon.flush()
+    assert.equal(icon.menuPanel ?? null, null)
+    icon.unmountIcon()
+  })
+
+  it('walks the layers with the arrow keys and wraps', async () => {
+    const icon = await mountIcon({ draft: '帮我看看' })
+    await icon.openMenu()
+    await icon.flush()
+    await icon.pressKey(icon.dom.window.document.activeElement, { key: 'ArrowDown' })
+    assert.equal(icon.dom.window.document.activeElement, icon.modeRows[1])
+    await icon.pressKey(icon.dom.window.document.activeElement, { key: 'ArrowUp' })
+    assert.equal(icon.dom.window.document.activeElement, icon.modeRows[0])
+    await icon.pressKey(icon.dom.window.document.activeElement, { key: 'ArrowUp' })
+    assert.equal(
+      icon.dom.window.document.activeElement,
+      icon.modeRows[3],
+      'ArrowUp from the first row wraps to the last',
+    )
+    icon.unmountIcon()
+  })
+
+  // Host menu semantics: a press on an open trigger closes the panel. A left
+  // click must not both close the menu and start a polish (spec story 21).
+  it('closes the open menu on a left click instead of polishing', async () => {
+    const icon = await mountIcon({ draft: '帮我看看' })
+    await icon.openMenu()
+    await icon.flush()
+    assert.ok(icon.menuPanel)
+    await icon.clickPolish()
+    await icon.flush()
+    assert.equal(icon.menuPanel ?? null, null, 'a trigger press closes the open menu')
+    assert.equal(
+      icon.requests.filter((r) => r.url.endsWith(POLISH_ROUTE)).length,
+      0,
+      'closing the menu is not a polish',
+    )
+    await icon.clickPolish()
+    await icon.flush()
+    assert.equal(
+      icon.requests.filter((r) => r.url.endsWith(POLISH_ROUTE)).length,
+      1,
+      'with the menu closed the left click polishes again',
+    )
+    icon.unmountIcon()
+  })
+
+  it('keeps the left click the polish and the right click the menu', async () => {
+    const icon = await mountIcon({ draft: '帮我看看' })
+    await icon.clickPolish()
+    await icon.flush()
+    assert.equal(icon.menuPanel ?? null, null, 'a left click never opens the menu')
+    assert.equal(
+      icon.requests.filter((r) => r.url.endsWith(POLISH_ROUTE)).length,
+      1,
+      'the left click still polishes',
+    )
+    await icon.openMenu()
+    await icon.flush()
+    assert.equal(
+      icon.requests.filter((r) => r.url.endsWith(POLISH_ROUTE)).length,
+      1,
+      'opening the menu never polishes',
+    )
+    icon.unmountIcon()
   })
 })
 
 describe('composer seat', { skip }, () => {
-  it('renders nothing while the saved setting hides it', async () => {
-    const icon = await mountIcon({ draft: '需要润色', polishEnabled: false })
-    assert.equal(icon.polishButton ?? null, null)
-    icon.unmountIcon()
-    icon.unmount()
-  })
-
-  it('renders nothing while the draft is empty, and comes back with text', async () => {
+  it('renders the seat only while the draft has text', async () => {
     const icon = await mountIcon({ draft: '' })
     assert.equal(icon.polishButton ?? null, null)
     icon.setDraft('帮我看看')
     await icon.flush()
-    assert.ok(icon.polishButton, 'the seat must come back once the draft has text')
+    assert.ok(icon.polishButton, 'the seat appears once the draft has text')
     icon.setDraft('')
     await icon.flush()
     assert.equal(icon.polishButton ?? null, null, 'an empty draft hides the seat again')
     icon.unmountIcon()
-    icon.unmount()
   })
 
   it('sends the draft and the session selection, then replaces the draft', async () => {
@@ -578,7 +788,6 @@ describe('composer seat', { skip }, () => {
     assert.deepEqual(icon.insertCalls[0].span, { start: 0, end: '帮我看看'.length, draftRev: 7 })
     assert.ok(icon.undoButton, 'the undo arrow appears after a replace')
     icon.unmountIcon()
-    icon.unmount()
   })
 
   it('falls back to setDraft when the editor refuses the span insert', async () => {
@@ -595,7 +804,6 @@ describe('composer seat', { skip }, () => {
     assert.deepEqual(icon.applied, ['一个清晰的请求'])
     assert.equal(icon.setDraftCalls.length, 1)
     icon.unmountIcon()
-    icon.unmount()
   })
 
   it('flags the draft as carrying attachments when one is present', async () => {
@@ -615,7 +823,6 @@ describe('composer seat', { skip }, () => {
     await icon.flush()
     assert.equal(bodies[0].attachments, true, 'the host cannot see attachments; the client must say so')
     icon.unmountIcon()
-    icon.unmount()
   })
 
   it('refuses a draft past the cap without a request', async () => {
@@ -632,7 +839,6 @@ describe('composer seat', { skip }, () => {
       { level: 'error', text: `内容太长,暂不支持润色(超过 8000 字符)。` },
     ])
     icon.unmountIcon()
-    icon.unmount()
   })
 
   it('cancels the in-flight polish on a second click', async () => {
@@ -657,7 +863,6 @@ describe('composer seat', { skip }, () => {
     assert.equal(icon.polishButton.getAttribute('aria-busy'), 'false')
     assert.deepEqual(icon.notices, [{ level: 'info', text: '已取消润色。' }])
     icon.unmountIcon()
-    icon.unmount()
   })
 
   it('restores the pre-polish draft through the undo arrow', async () => {
@@ -677,7 +882,6 @@ describe('composer seat', { skip }, () => {
     assert.equal(icon.undoButton ?? null, null)
     assert.deepEqual(icon.notices.at(-1), { level: 'info', text: '已撤销,输入框回到润色前的内容。' })
     icon.unmountIcon()
-    icon.unmount()
   })
 
   it('drops the undo offer at the next edit', async () => {
@@ -695,7 +899,6 @@ describe('composer seat', { skip }, () => {
     await icon.flush()
     assert.equal(icon.undoButton ?? null, null, 'the undo offer dies when the draft moves on')
     icon.unmountIcon()
-    icon.unmount()
   })
 
   it('drops a result the user typed over while it was in flight', async () => {
@@ -713,7 +916,6 @@ describe('composer seat', { skip }, () => {
     assert.equal(icon.draftNow, '我先改一句', 'the newer text wins')
     assert.deepEqual(icon.notices, [{ level: 'info', text: '润色期间内容被修改,已放弃本次结果。' }])
     icon.unmountIcon()
-    icon.unmount()
   })
 
   it('maps a rejected request to the sentence that names the way out', async () => {
@@ -734,7 +936,6 @@ describe('composer seat', { skip }, () => {
       await icon.flush()
       assert.deepEqual(icon.notices, [{ level: 'error', text: expected }])
       icon.unmountIcon()
-      icon.unmount()
     }
   })
 
@@ -754,7 +955,6 @@ describe('composer seat', { skip }, () => {
       { level: 'error', text: '模型这次没有给出可用的正文。再试一次,或换个模型。' },
     ])
     icon.unmountIcon()
-    icon.unmount()
   })
 
   it('spins the arc while the polish is in flight and stops when it lands', async () => {
@@ -771,6 +971,5 @@ describe('composer seat', { skip }, () => {
     assert.equal(icon.polishButton.getAttribute('aria-busy'), 'false')
     assert.ok(icon.polishButton.querySelector('svg'), 'a glyph is back once the call ended')
     icon.unmountIcon()
-    icon.unmount()
   })
 })

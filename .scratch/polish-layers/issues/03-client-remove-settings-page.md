@@ -1,6 +1,6 @@
 # 工单03：客户端删掉设置页与「显示／隐藏」链路
 
-Status: ready-for-agent
+Status: resolved
 Effort: polish-layers
 Spec: `.scratch/polish-layers/spec.md`
 

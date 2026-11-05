@@ -1,6 +1,6 @@
 # 工单05：文档与版本
 
-Status: ready-for-agent
+Status: resolved
 Effort: polish-layers
 Spec: `.scratch/polish-layers/spec.md`
 Blocked by: 01, 02, 03, 04

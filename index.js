@@ -2,8 +2,8 @@
  * dsh-chat-polish — Host half.
  *
  * Serves the composer's AI-polish seat: one POST route turns the chat draft
- * into a polished draft, and one small state file remembers whether the seat is
- * shown and which polish layer it applies.
+ * into a polished draft, and one small state file remembers which polish layer
+ * it applies.
  *
  * Structural facts that shape this file:
  *
@@ -35,7 +35,7 @@ import { basename, dirname, join } from 'node:path'
 /** Services this plugin hard-depends on. */
 export const inject = ['connection']
 
-/** State route: read the two settings and write them back. */
+/** State route: read the stored polish layer and write it back. */
 const STATE_ROUTE = '/api/dsh-chat-polish.state'
 
 /** The POST the composer's polish icon calls: draft in, polished draft out. */
@@ -45,11 +45,11 @@ const POLISH_ROUTE = '/api/dsh-chat-polish.polish'
  * The layer the polish call rewrites a draft with.
  *
  * `auto` lets the model classify the draft and pick a layer itself; the other
- * two pin it. These identifiers are the stored form AND the request-level
+ * three pin it. These identifiers are the stored form AND the request-level
  * override, so a per-click control can be added later without a second
  * vocabulary.
  */
-const POLISH_MODES = ['auto', 'conservative', 'expand']
+const POLISH_MODES = ['auto', 'conservative', 'standard', 'expand']
 
 /** The layer a fresh install, a missing field, or a bad value resolves to. */
 const DEFAULT_POLISH_MODE = 'auto'
@@ -118,12 +118,13 @@ function characterCount(value) {
  * Coerce arbitrary parsed JSON into a valid state object.
  *
  * A hand-edited or truncated file must not take the wand down: an invalid state
- * degrades to "shown, auto" instead of throwing inside a route.
+ * degrades to the default instead of throwing inside a route. Any field this
+ * build no longer knows — an older file's show/hide flag, say — is ignored
+ * rather than carried into the returned state.
  */
 function normalizeState(raw) {
   if (raw === null || typeof raw !== 'object') return defaultState()
   return {
-    polishEnabled: raw.polishEnabled !== false,
     // A hand-edited or stale file may name a layer this build does not have;
     // the button must keep working, so anything unrecognized reads as 自动.
     polishMode: POLISH_MODES.includes(raw.polishMode) ? raw.polishMode : DEFAULT_POLISH_MODE,
@@ -131,7 +132,7 @@ function normalizeState(raw) {
 }
 
 function defaultState() {
-  return { polishEnabled: true, polishMode: DEFAULT_POLISH_MODE }
+  return { polishMode: DEFAULT_POLISH_MODE }
 }
 
 /**
@@ -579,21 +580,21 @@ const POLISH_PASTE_RULE =
   'Pasted material — code, logs, stack traces, quotes, paths, URLs, IDs — stays exactly as pasted: same characters, same line breaks, same indentation. Rewrite only the user\'s own words around it and never retype, translate or reformat the paste.'
 
 /**
- * The classifier, stacked only in `auto`.
+ * The router, stacked only in `auto`.
  *
- * A single set of rules cannot serve three kinds of draft at once: an
- * instruction wants structure, a question must never be answered, and prose
- * written for a human wants the opposite of both. Small models follow a
- * numbered route far better than an abstract principle, so the categories are
- * named and the fallback is spelled out.
+ * `auto` does not carry a rewrite style of its own: it places the draft on one
+ * of the three explicit layers and that layer's block does the work. The
+ * thresholds are spelled out because small models follow a numbered route far
+ * better than an abstract principle — and because the everyday middle case (an
+ * ordinary task) used to fall back to the conservative layer, which is why a
+ * short request stayed short.
  */
 const POLISH_DISPATCH = [
-  'FIRST, decide what the draft is. Then rewrite it as that kind of text, in its own language:',
-  '1. INSTRUCTION — the user asks the assistant to do work. Keep a short spoken request spoken; when it already carries two or more concrete requirements, arrange them as task / requirements / output.',
-  '2. QUESTION — the user asks the assistant something. Make it clearer with the context and the answer form it needs. NEVER answer it and never invent the missing facts.',
-  '3. PROSE — the user wrote text for a human to read. Rewrite sentence by sentence so it reads like something a person wrote.',
-  'Unclear which one: treat it as an instruction, conservative layer.',
-  'CONSERVATIVE layer: restructure only, nothing new. EXPAND layer: you may add the general quality requirements any competent engineer would ask for (output format, edge cases, how it will be verified); never invent specifics and never decide something that belongs to the user.',
+  'FIRST, decide which layer this draft needs. Then rewrite it as that kind of text, in its own language:',
+  '1. CONSERVATIVE — prose written for a human, a question, or a one-line spoken request: restructure only, add nothing. Never answer a question and never invent a fact the draft is missing.',
+  '2. STANDARD — an ordinary task, meaning an instruction with a concrete ask: restructure, and where it helps state the output form the result should take and where it should be placed. No robustness requirements.',
+  '3. EXPAND — a task carrying two or more concrete requirements, or one whose result must be run or verified: the standard treatment, plus the general quality requirements any competent engineer would ask for.',
+  'When it is unclear which layer fits, use the CONSERVATIVE layer.',
 ].join('\n')
 
 /** Layer A: restructure only. */
@@ -604,16 +605,31 @@ const POLISH_LAYER_CONSERVATIVE = [
 ].join('\n')
 
 /**
- * The missing-information line, stacked only when the EXPAND layer can run.
+ * Layer S: restructure plus an output form, and nothing else.
+ *
+ * The gap this fills: CONSERVATIVE adds nothing, so a short request stays a
+ * short request, and EXPAND jumps straight to edge cases, error handling and
+ * verification the user never asked for. STANDARD is allowed to pin down the
+ * shape of the answer — the format and where the result goes — and stops there.
+ */
+const POLISH_LAYER_STANDARD = [
+  'LAYER: STANDARD. Restructure as the conservative layer does, and you may also state the OUTPUT FORM the task needs: what format the result should take and where it should be placed (a file, a code block, an inline answer).',
+  'Do NOT add robustness requirements: no edge cases, no error handling, no verification or test steps. Do not invent specifics: file names, versions, numbers, paths, libraries, parameter values; never make a choice that belongs to the user.',
+].join('\n')
+
+/**
+ * The missing-information line, stacked whenever the STANDARD or EXPAND layer
+ * can run.
  *
  * The user's choice here was explicit: when the draft leaves something out,
  * do not guess a default — put one short line in the draft addressed to the
  * assistant, so IT asks instead of building on an invented assumption. The
- * line is scoped to the expand layer on purpose: the conservative layer adds
- * nothing, so it has nothing to clarify.
+ * line is scoped to the layers that may add requirements (standard, expand, and
+ * `auto` when it routes to either): the conservative layer adds nothing, so it
+ * has nothing to clarify.
  */
 const POLISH_MISSING_INFO =
-  'When following the EXPAND layer and the draft lacks something the task cannot run without ("this error" with no error, no system, no file, no version): do not guess and do not invent it. End the draft with ONE short line addressed to the assistant, in the draft\'s language, asking it to confirm whatever is unclear before starting. No heading, no question to the user.'
+  'When following the STANDARD or EXPAND layer and the draft lacks something the task cannot run without ("this error" with no error, no system, no file, no version): do not guess and do not invent it. End the draft with ONE short line addressed to the assistant, in the draft\'s language, asking it to confirm whatever is unclear before starting. No heading, no question to the user.'
 
 /** Layer B: general requirements allowed, invented specifics not. */
 const POLISH_LAYER_EXPAND = [
@@ -661,17 +677,19 @@ function polishSystemPrompt(mode, attachments = false) {
   const blocks = [POLISH_CORE_RULES, POLISH_PASTE_RULE]
   if (mode === 'conservative') {
     blocks.push(POLISH_LAYER_CONSERVATIVE)
+  } else if (mode === 'standard') {
+    blocks.push(POLISH_LAYER_STANDARD)
   } else if (mode === 'expand') {
     blocks.push(POLISH_LAYER_EXPAND)
-    // An attachment may already hold the missing information, and telling the
-    // assistant "ask me" next to a screenshot that answers it would be wrong.
-    if (attachments !== true) blocks.push(POLISH_MISSING_INFO)
   } else {
     blocks.push(POLISH_DISPATCH)
-    // `auto` may reach the expand layer, so it needs the same floor; the
-    // block itself only fires when the expand path is taken.
-    if (attachments !== true) blocks.push(POLISH_MISSING_INFO)
   }
+  // Every layer but conservative may add requirements, so every one but
+  // conservative gets the missing-information floor — `auto` included, because
+  // it routes to standard or expand. An attachment may already hold the missing
+  // information, and telling the assistant "ask me" next to a screenshot that
+  // answers it would be wrong.
+  if (mode !== 'conservative' && attachments !== true) blocks.push(POLISH_MISSING_INFO)
   blocks.push(POLISH_DEAI)
   blocks.push(POLISH_SELF_CHECK)
   return blocks.join('\n\n')
@@ -851,12 +869,6 @@ function readUpdate(request, current) {
         throw badRequest('body must be a JSON object')
       }
       const next = { ...current }
-      if (body.polishEnabled !== undefined) {
-        if (typeof body.polishEnabled !== 'boolean') {
-          throw badRequest('"polishEnabled" must be a boolean')
-        }
-        next.polishEnabled = body.polishEnabled
-      }
       if (body.polishMode !== undefined) {
         if (!POLISH_MODES.includes(body.polishMode)) {
           throw badRequest(`"polishMode" must be one of ${POLISH_MODES.join(', ')}`)
@@ -918,7 +930,7 @@ export function apply(ctx) {
     }
   }
 
-  // The Client half's channel to the two settings. `connection.fetch` applies
+  // The Client half's channel to the stored polish layer. `connection.fetch` applies
   // the Host/Origin fence and the browser-session cookie, so these routes need
   // no token handling of their own.
   ctx.connection.fetch.register({

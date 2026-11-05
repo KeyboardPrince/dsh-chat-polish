@@ -210,13 +210,13 @@ describe('state reading', () => {
   it('degrades a malformed file to the defaults instead of failing activation', async () => {
     const home = await mkdtemp(join(tmpdir(), 'chat-polish-'))
     await mkdir(join(home, 'dsh-chat-polish'), { recursive: true })
-    await writeFile(join(home, 'dsh-chat-polish', 'settings.json'), '{ "polishEnabled": ', 'utf8')
+    await writeFile(join(home, 'dsh-chat-polish', 'settings.json'), '{ "polishMode": ', 'utf8')
     process.env.DSH_HOME = home
     const { ctx, routes } = makeCtx()
     apply(ctx)
     const route = routes.find((r) => r.path.endsWith('.state'))
     const { body } = await get(route)
-    assert.deepEqual(body.state, { polishEnabled: true, polishMode: 'auto' })
+    assert.deepEqual(body.state, { polishMode: 'auto' })
   })
 
   it('reads an unknown stored mode as auto instead of failing', async () => {
@@ -226,10 +226,13 @@ describe('state reading', () => {
     app.teardown()
   })
 
-  it('reads a stored false as off, not as missing', async () => {
-    const app = await boot({ state: { polishEnabled: false } })
+  it('ignores a leftover show/hide field from an older file without rewriting it', async () => {
+    const app = await boot({ state: { polishEnabled: false, polishMode: 'expand' } })
     const { body } = await get(app.route('GET'))
-    assert.equal(body.state.polishEnabled, false)
+    assert.deepEqual(body.state, { polishMode: 'expand' })
+    // The user's old file is read through, never tidied up behind their back.
+    const onDisk = JSON.parse(await readFile(app.stateFile, 'utf8'))
+    assert.deepEqual(onDisk, { polishEnabled: false, polishMode: 'expand' })
     app.teardown()
   })
 })
@@ -247,30 +250,28 @@ describe('state route', () => {
     const app = await boot()
     const { status, body } = await get(app.route('GET'))
     assert.equal(status, 200)
-    assert.deepEqual(body.state, { polishEnabled: true, polishMode: 'auto' })
+    assert.deepEqual(body.state, { polishMode: 'auto' })
+    assert.equal('polishEnabled' in body.state, false, 'the show/hide field is gone from state')
     assert.equal(body.meta.maxChars, MAX_CHARS)
-    assert.deepEqual(body.meta.modes, ['auto', 'conservative', 'expand'])
+    assert.deepEqual(body.meta.modes, ['auto', 'conservative', 'standard', 'expand'])
     assert.ok(body.meta.path.endsWith('settings.json'))
     app.teardown()
   })
 
-  it('POST persists both settings and survives a restart', async () => {
+  it('POST persists the mode and survives a restart', async () => {
     const app = await boot()
-    const { status, body } = await post(app.route('POST'), {
-      polishEnabled: false,
-      polishMode: 'expand',
-    })
+    const { status, body } = await post(app.route('POST'), { polishMode: 'expand' })
     assert.equal(status, 200)
-    assert.deepEqual(body.state, { polishEnabled: false, polishMode: 'expand' })
+    assert.deepEqual(body.state, { polishMode: 'expand' })
     const onDisk = JSON.parse(await readFile(app.stateFile, 'utf8'))
-    assert.deepEqual(onDisk, { polishEnabled: false, polishMode: 'expand' })
+    assert.deepEqual(onDisk, { polishMode: 'expand' })
     app.teardown()
   })
 
-  it('keeps a stored field when a later save omits it', async () => {
-    const app = await boot({ state: { polishEnabled: false, polishMode: 'expand' } })
-    const { body } = await post(app.route('POST'), { polishMode: 'conservative' })
-    assert.deepEqual(body.state, { polishEnabled: false, polishMode: 'conservative' })
+  it('keeps the stored mode when a later save omits it', async () => {
+    const app = await boot({ state: { polishMode: 'expand' } })
+    const { body } = await post(app.route('POST'), {})
+    assert.deepEqual(body.state, { polishMode: 'expand' })
     app.teardown()
   })
 
@@ -284,30 +285,37 @@ describe('state route', () => {
 
   it('reports a body that is not valid JSON as a 400, not a 500', async () => {
     const app = await boot()
-    const { status, body } = await post(app.route('POST'), '{ "polishEnabled": ')
+    const { status, body } = await post(app.route('POST'), '{ "polishMode": ')
     assert.equal(status, 400)
     assert.equal(body.code, 'bad-request')
     app.teardown()
   })
 
   it('rejects invalid values without changing the stored state', async () => {
-    const cases = [{ polishEnabled: 'yes' }, { polishMode: 'aggressive' }, { polishMode: 3 }]
+    const cases = [{ polishMode: 'aggressive' }, { polishMode: 3 }]
     for (const patch of cases) {
-      const app = await boot({ state: { polishEnabled: false, polishMode: 'expand' } })
+      const app = await boot({ state: { polishMode: 'expand' } })
       const { status } = await post(app.route('POST'), patch)
       assert.equal(status, 400)
       const { body } = await get(app.route('GET'))
-      assert.deepEqual(body.state, { polishEnabled: false, polishMode: 'expand' })
+      assert.deepEqual(body.state, { polishMode: 'expand' })
       app.teardown()
     }
   })
 
   it('drops unknown fields left over in a stale draft', async () => {
     const app = await boot()
-    const { body } = await post(app.route('POST'), { polishMode: 'expand', projects: [] })
-    assert.deepEqual(Object.keys(body.state).sort(), ['polishEnabled', 'polishMode'])
+    // A stale client may still send the retired show/hide field; it is an
+    // unknown field now, ignored on the way in and dropped by the next save.
+    const { body } = await post(app.route('POST'), {
+      polishMode: 'expand',
+      polishEnabled: false,
+      projects: [],
+    })
+    assert.deepEqual(body.state, { polishMode: 'expand' })
+    assert.deepEqual(Object.keys(body.state).sort(), ['polishMode'])
     const onDisk = JSON.parse(await readFile(app.stateFile, 'utf8'))
-    assert.deepEqual(Object.keys(onDisk).sort(), ['polishEnabled', 'polishMode'])
+    assert.deepEqual(Object.keys(onDisk).sort(), ['polishMode'])
     app.teardown()
   })
 })
@@ -394,11 +402,74 @@ describe('polish route', () => {
     )
     conservativeApp.teardown()
 
+    const standard = fakeModel()
+    const standardApp = await boot({ model: standard, state: { polishMode: 'standard' } })
+    await postPolish(standardApp.polishRoute(), { text: '写个脚本' })
+    assert.match(standard.calls[0].system, /LAYER: STANDARD/)
+    assert.match(standard.calls[0].system, /confirm whatever is unclear/)
+    standardApp.teardown()
+
     const auto = fakeModel()
     const autoApp = await boot({ model: auto, state: { polishMode: 'auto' } })
     await postPolish(autoApp.polishRoute(), { text: '写个脚本' })
-    assert.match(auto.calls[0].system, /FIRST, decide what the draft is/)
+    assert.match(auto.calls[0].system, /FIRST, decide which layer/)
     autoApp.teardown()
+  })
+
+  // The layer the standard 档 adds: it may pin down the shape of the answer,
+  // and it may ask for missing facts, but the robustness requirements stay
+  // expand-only.
+  it('lets the standard layer ask for an output form, not for robustness', async () => {
+    const model = fakeModel()
+    const app = await boot({ model, state: { polishMode: 'standard' } })
+    await postPolish(app.polishRoute(), { text: '写个脚本' })
+    const system = model.calls[0].system
+    assert.match(system, /output form/i)
+    assert.match(system, /Do NOT add robustness requirements/)
+    assert.equal(
+      /You may add the general quality requirements/.test(system),
+      false,
+      'edge cases, error handling and verification are the expand layer\'s to add',
+    )
+    assert.equal(/LAYER: EXPAND/.test(system), false)
+    app.teardown()
+  })
+
+  // 自动 is a router now, not a two-way note: the model has to place the draft
+  // on one of the three explicit layers, with a named fallback.
+  it('stacks a three-way dispatch block in auto', async () => {
+    const model = fakeModel()
+    const app = await boot({ model, state: { polishMode: 'auto' } })
+    await postPolish(app.polishRoute(), { text: '写个脚本' })
+    const system = model.calls[0].system
+    assert.match(system, /FIRST, decide which layer/)
+    assert.match(system, /STANDARD/)
+    assert.match(system, /two or more concrete requirements/)
+    assert.match(system, /unclear which layer/)
+    assert.equal(
+      /LAYER: (CONSERVATIVE|STANDARD|EXPAND)/.test(system),
+      false,
+      'auto routes between the layers; it does not stack one of them',
+    )
+    app.teardown()
+  })
+
+  it('lets the request override the stored layer with standard', async () => {
+    const model = fakeModel()
+    const app = await boot({ model, state: { polishMode: 'expand' } })
+    await postPolish(app.polishRoute(), { text: '写个脚本', mode: 'standard' })
+    assert.match(model.calls[0].system, /LAYER: STANDARD/)
+    app.teardown()
+  })
+
+  it('rejects an unknown layer on the polish route as a 400', async () => {
+    const model = fakeModel()
+    const app = await boot({ model })
+    const { status, body } = await postPolish(app.polishRoute(), { text: '写个脚本', mode: 'extreme' })
+    assert.equal(status, 400)
+    assert.equal(body.code, 'bad-request')
+    assert.equal(model.calls.length, 0, 'a rejected layer must reach no model')
+    app.teardown()
   })
 
   it('lets the request override the stored layer', async () => {
@@ -605,28 +676,37 @@ describe('polish route', () => {
 describe('hot sync', () => {
   it('re-reads the state file out of band, without a reload', async () => {
     const app = await boot()
-    await seed(app.stateFile, { polishEnabled: false, polishMode: 'expand' })
+    await seed(app.stateFile, { polishMode: 'expand' })
     await sleep(400)
     const { body } = await get(app.route('GET'))
-    assert.deepEqual(body.state, { polishEnabled: false, polishMode: 'expand' })
+    assert.deepEqual(body.state, { polishMode: 'expand' })
+    app.teardown()
+  })
+
+  it('hot-syncs an old file that still carries a show/hide field', async () => {
+    const app = await boot()
+    await seed(app.stateFile, { polishEnabled: false, polishMode: 'conservative' })
+    await sleep(400)
+    const { body } = await get(app.route('GET'))
+    assert.deepEqual(body.state, { polishMode: 'conservative' })
     app.teardown()
   })
 
   it('survives a malformed hand edit and keeps the last good state', async () => {
-    const app = await boot({ state: { polishEnabled: false, polishMode: 'expand' } })
+    const app = await boot({ state: { polishMode: 'expand' } })
     await seed(app.stateFile, '{ not json')
     await sleep(400)
     const { body } = await get(app.route('GET'))
-    assert.deepEqual(body.state, { polishEnabled: false, polishMode: 'expand' })
+    assert.deepEqual(body.state, { polishMode: 'expand' })
     app.teardown()
   })
 
   it('returns to the defaults when the state file is deleted outright', async () => {
-    const app = await boot({ state: { polishEnabled: false, polishMode: 'expand' } })
+    const app = await boot({ state: { polishMode: 'expand' } })
     await rm(app.stateFile)
     await sleep(400)
     const { body } = await get(app.route('GET'))
-    assert.deepEqual(body.state, { polishEnabled: true, polishMode: 'auto' })
+    assert.deepEqual(body.state, { polishMode: 'auto' })
     app.teardown()
   })
 
@@ -634,10 +714,10 @@ describe('hot sync', () => {
     const app = await boot({ stateDir: false })
     const saved = await post(app.route('POST'), { polishMode: 'conservative' })
     assert.equal(saved.status, 200, 'the first save creates the directory')
-    await seed(app.stateFile, { polishEnabled: false, polishMode: 'expand' })
+    await seed(app.stateFile, { polishMode: 'expand' })
     await sleep(400)
     const { body } = await get(app.route('GET'))
-    assert.deepEqual(body.state, { polishEnabled: false, polishMode: 'expand' })
+    assert.deepEqual(body.state, { polishMode: 'expand' })
     app.teardown()
   })
 })
@@ -647,12 +727,12 @@ describe('concurrent writes', () => {
     const app = await boot()
     const route = app.route('POST')
     await Promise.all([
-      post(route, { polishEnabled: false, polishMode: 'expand' }),
-      post(route, { polishEnabled: true, polishMode: 'conservative' }),
-      post(route, { polishEnabled: false, polishMode: 'auto' }),
+      post(route, { polishMode: 'expand' }),
+      post(route, { polishMode: 'conservative' }),
+      post(route, { polishMode: 'auto' }),
     ])
     const onDisk = JSON.parse(await readFile(app.stateFile, 'utf8'))
-    assert.deepEqual(Object.keys(onDisk).sort(), ['polishEnabled', 'polishMode'])
+    assert.deepEqual(Object.keys(onDisk).sort(), ['polishMode'])
     const { body } = await get(app.route('GET'))
     assert.deepEqual(body.state, onDisk, 'the live state matches the file')
     app.teardown()
