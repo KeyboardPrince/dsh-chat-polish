@@ -1,8 +1,8 @@
-# Bundle patch for @local/dsh-chat-polish.
+# Bundle patch for dsh-chat-polish.
 #
 # One Host row, and no `config`: this plugin serves the composer's polish seat
 # only. It registers no system-prompt section, so it has no `order` to tune and
 # nothing to place in the assembly.
 - insert:
     - id: dsh-chat-polish
-      name: '@local/dsh-chat-polish'
+      name: 'dsh-chat-polish'

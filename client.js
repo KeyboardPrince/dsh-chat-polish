@@ -13,7 +13,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: '@local/dsh-chat-polish',
+  id: 'dsh-chat-polish',
   factory(require) {
     const React = require('react')
     const { createElement: h, useCallback, useEffect, useRef, useState } = React

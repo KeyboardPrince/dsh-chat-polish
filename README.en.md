@@ -41,19 +41,21 @@ No menu, no settings, nothing stored — the model decides which layer the draft
 
 ## Install
 
-This plugin is **not published to npm and not in the plugin market** — install it from this checkout.
+The package name is `dsh-chat-polish`.
 
-### Plugin manager (desktop app)
+### Plugin market / plugin manager
 
-Use the plugin manager's local install entry (`install_bundle`) with this package's directory as the target. The desktop profile belongs to the plugin manager; the CLI will not touch it.
+Search the plugin market for **`dsh-chat-polish`**. On the desktop app the plugin manager's `install_bundle` works too. The desktop profile belongs to the plugin manager; the CLI will not touch it.
 
 ### Command line (a profile the CLI owns)
 
-For `web`, `tui`, `headless` or a custom profile, install the local path:
+For `web`, `tui`, `headless` or a custom profile:
 
 ```console
-dsh plugin --profile web add /path/to/dsh-chat-polish
+dsh plugin --profile web add dsh-chat-polish
 ```
+
+A local checkout works too: `dsh plugin --profile web add /path/to/dsh-chat-polish`.
 
 `dsh plugin --profile <name> <args…>` is a pnpm passthrough, so it needs a working `pnpm` on `PATH`.
 

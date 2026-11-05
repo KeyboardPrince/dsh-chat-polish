@@ -41,19 +41,21 @@ DeepSeek Harness 插件：**在聊天输入框里加一个星形按钮**。点�
 
 ## 安装
 
-本插件**不发布到 npm，也不上插件市场**——从这份源码装。
+包名是 `dsh-chat-polish`。
 
-### 插件管理器（桌面版）
+### 插件市场 / 插件管理器
 
-用插件管理器的本地安装入口（`install_bundle`），目标是本包所在的目录。桌面应用的 profile 归插件管理器管，CLI 不会去动它。
+在 DSH 的插件市场里按包名 **`dsh-chat-polish`** 搜索安装。桌面版也可以走插件管理器的 `install_bundle`。桌面应用的 profile 归插件管理器管，CLI 不会去动它。
 
 ### 命令行（CLI 管辖的 profile）
 
-对 `web`、`tui`、`headless` 或自定义 profile，装本地路径：
+对 `web`、`tui`、`headless` 或自定义 profile：
 
 ```console
-dsh plugin --profile web add /path/to/dsh-chat-polish
+dsh plugin --profile web add dsh-chat-polish
 ```
+
+也可以装本地源码目录：`dsh plugin --profile web add /path/to/dsh-chat-polish`。
 
 `dsh plugin --profile <name> <args…>` 是 pnpm 的透传，所以 PATH 上需要有可用的 `pnpm`。
 

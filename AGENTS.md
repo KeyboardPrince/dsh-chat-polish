@@ -4,7 +4,7 @@ Guidance for AI agents working in this repository.
 
 ## What this repo is
 
-`@local/dsh-chat-polish`, a DeepSeek Harness bundle. It adds an **AI 润色** seat
+`dsh-chat-polish`, a DeepSeek Harness bundle. It adds an **AI 润色** seat
 to the chat composer: one click rewrites the draft in place, and the model picks
 the layer that rewrite needs. It was split out of `dsh-prompt-editor`, which
 used to carry both this feature and the global-prompt editor.
