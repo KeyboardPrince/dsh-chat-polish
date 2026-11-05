@@ -380,6 +380,17 @@ describe('plugin registration', { skip }, () => {
 })
 
 describe('composer seat', { skip }, () => {
+  it('draws the sparkle hollow at rest and solid on hover', async () => {
+    const icon = await mountIcon({ draft: '写个脚本' })
+    const glyph = () => icon.polishButton.querySelector('polygon')
+    assert.equal(glyph().getAttribute('fill'), 'none', 'at rest the sparkle is an outline')
+    await deps.act(async () => {
+      icon.polishButton.dispatchEvent(new icon.dom.window.MouseEvent('mouseover', { bubbles: true }))
+    })
+    assert.equal(glyph().getAttribute('fill'), 'currentColor', 'hovering fills it in')
+    icon.unmountIcon()
+  })
+
   it('renders the seat only while the draft has text', async () => {
     const icon = await mountIcon({ draft: '' })
     assert.equal(icon.polishButton ?? null, null)

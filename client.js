@@ -375,20 +375,17 @@ window.__ModuleLoader__.load({
             : h(
                 'svg',
                 { width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': 'true' },
-                // Magic wand (diagonal, tip at top-right) plus two sparks.
-                h('path', {
-                  d: 'M9.2 3.1 12.9 6.8 5.7 14 2 10.3z',
-                  fill: 'none',
+                // A four-point sparkle, hollow at rest and solid on hover —
+                // the host's own chips mark hover with a fill, and the wand it
+                // replaces could not survive the size: its outline's inner hole
+                // is under 2px here, so at 14px it closed up and the three
+                // sparks ran into the stroke.
+                h('polygon', {
+                  points: '8 1.4 9.98 6.02 14.6 8 9.98 9.98 8 14.6 6.02 9.98 1.4 8 6.02 6.02',
+                  fill: hovered === 'polish' ? 'currentColor' : 'none',
                   stroke: 'currentColor',
                   'strokeWidth': 1.4,
                   'strokeLinejoin': 'round',
-                }),
-                h('path', {
-                  d: 'M10.6 1.2v1.6M12.9 3.5l1.1-1.1M14.8 5.4l-1.6.4',
-                  fill: 'none',
-                  stroke: 'currentColor',
-                  'strokeWidth': 1.4,
-                  'strokeLinecap': 'round',
                 }),
               ),
         ),
