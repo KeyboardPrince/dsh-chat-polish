@@ -41,7 +41,7 @@ No menu, no settings, nothing stored — the model decides which layer the draft
 
 ## Install
 
-The package name is `dsh-chat-polish`. **It is not on npm yet**, so the plugin market cannot find it — install it from this checkout for now.
+This plugin is **not published to npm and not in the plugin market** — install it from this checkout.
 
 ### Plugin manager (desktop app)
 
@@ -56,14 +56,6 @@ dsh plugin --profile web add /path/to/dsh-chat-polish
 ```
 
 `dsh plugin --profile <name> <args…>` is a pnpm passthrough, so it needs a working `pnpm` on `PATH`.
-
-### Once it is on npm
-
-Search the plugin market for `dsh-chat-polish`, or:
-
-```console
-dsh plugin --profile web add dsh-chat-polish
-```
 
 ## Compatibility
 
