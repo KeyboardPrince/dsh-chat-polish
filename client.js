@@ -387,11 +387,11 @@ window.__ModuleLoader__.load({
                 // an outline of this shape has no room for its arms at 14px and
                 // closes into a ring.
                 h('path', {
-                  d: 'M6 4.2 Q7.62 8.38 11.8 10 Q7.62 11.62 6 15.8 Q4.38 11.62 0.2 10 Q4.38 8.38 6 4.2 Z',
+                  d: 'M7 2 Q8.9 6.9 13.8 8.8 Q8.9 10.7 7 15.6 Q5.1 10.7 0.2 8.8 Q5.1 6.9 7 2 Z',
                   fill: 'currentColor',
                 }),
                 h('path', {
-                  d: 'M13.3 1 Q13.78 2.22 15 2.7 Q13.78 3.18 13.3 4.4 Q12.82 3.18 11.6 2.7 Q12.82 2.22 13.3 1 Z',
+                  d: 'M13 1.1 Q13.53 2.47 14.9 3 Q13.53 3.53 13 4.9 Q12.47 3.53 11.1 3 Q12.47 2.47 13 1.1 Z',
                   fill: 'currentColor',
                 }),
               ),
