@@ -489,27 +489,47 @@ const POLISH_OUTPUT_CONTRACT = [
 ].join('\n')
 
 /**
- * Compose the polish system prompt.
+ * The prompt blocks for one request, in the order they are stacked.
  *
  * Every request carries the router, because the layer is decided inside this
  * same call: there is no second request that could carry a chosen one.
  *
+ * Returned as \`{ id, text }\` pairs and exported, so the tests can pin WHICH
+ * blocks are stacked and in WHAT ORDER without pinning the wording of any one of
+ * them. The tests this replaced compared the positions of two phrases in the
+ * joined string: every rewording broke them, and one passed vacuously when its
+ * phrase was gone, because \`indexOf\` answers -1 rather than failing.
+ *
  * @param {boolean} [attachments] - whether the draft carries attachments.
- * @returns {string} the system prompt to send.
+ * @returns {{ id: string, text: string }[]} the blocks, in order.
  */
-function polishSystemPrompt(attachments = false) {
-  const blocks = [POLISH_CORE_RULES, POLISH_PASTE_RULE, POLISH_DISPATCH]
+export function polishBlocks(attachments = false) {
+  const blocks = [
+    { id: 'core', text: POLISH_CORE_RULES },
+    { id: 'paste', text: POLISH_PASTE_RULE },
+    { id: 'router', text: POLISH_DISPATCH },
+  ]
   // The missing-information line cannot be scoped to a layer up front — the
   // router picks one during this call — so the block names the layers it
   // belongs to and a draft that lands on the conservative layer ignores it. An
   // attachment may already hold the missing information, and telling the
   // assistant "ask me" next to a screenshot that answers it would be wrong.
-  if (attachments !== true) blocks.push(POLISH_MISSING_INFO)
-  blocks.push(POLISH_NO_ACTIONS)
-  blocks.push(POLISH_DEAI)
-  blocks.push(POLISH_SELF_CHECK)
-  blocks.push(POLISH_OUTPUT_CONTRACT)
-  return blocks.join('\n\n')
+  if (attachments !== true) blocks.push({ id: 'missing', text: POLISH_MISSING_INFO })
+  blocks.push({ id: 'no-actions', text: POLISH_NO_ACTIONS })
+  blocks.push({ id: 'deai', text: POLISH_DEAI })
+  blocks.push({ id: 'self-check', text: POLISH_SELF_CHECK })
+  blocks.push({ id: 'contract', text: POLISH_OUTPUT_CONTRACT })
+  return blocks
+}
+
+/**
+ * Compose the polish system prompt.
+ *
+ * @param {boolean} [attachments] - whether the draft carries attachments.
+ * @returns {string} the system prompt to send.
+ */
+function polishSystemPrompt(attachments = false) {
+  return polishBlocks(attachments).map((block) => block.text).join('\n\n')
 }
 
 /**

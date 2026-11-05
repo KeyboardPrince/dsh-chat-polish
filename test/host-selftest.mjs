@@ -25,7 +25,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { apply, inject } from '../index.js'
+import { apply, inject, polishBlocks } from '../index.js'
 
 const MAX_CHARS = 8000
 
@@ -225,49 +225,67 @@ describe('polish route', () => {
     app.teardown()
   })
 
-  // There is one prompt now: the router. The three layers are descriptions
-  // inside it, not blocks a caller can pick.
-  it('stacks the router and the shared rules, and no layer body', async () => {
+  // The composition is pinned STRUCTURALLY — which blocks, in what order — so
+  // rewriting a rule cannot break it and a block that goes missing cannot pass
+  // it.
+  it('stacks the blocks the prompt is made of, in order', () => {
+    assert.deepEqual(
+      polishBlocks(false).map((block) => block.id),
+      ['core', 'paste', 'router', 'missing', 'no-actions', 'deai', 'self-check', 'contract'],
+    )
+    assert.deepEqual(
+      polishBlocks(true).map((block) => block.id),
+      ['core', 'paste', 'router', 'no-actions', 'deai', 'self-check', 'contract'],
+      'an attachment may already answer the clarifying line, so that block is dropped',
+    )
+  })
+
+  it('sends exactly those blocks, in that order', async () => {
     const model = fakeModel()
     const app = await boot({ model })
     await postPolish(app.polishRoute(), { text: '写个脚本' })
-    const system = model.calls[0].system
-    assert.match(system, /FIRST, decide which layer/)
-    assert.match(system, /two or more concrete requirements/)
-    assert.match(system, /unclear which layer/)
-    assert.match(system, /not by how short the draft is/)
-    assert.match(system, /however short the draft is/)
-    assert.match(system, /wants an answer rather than work/)
-    assert.match(system, /IN YOUR HEAD ONLY and never in your reply/)
-    assert.match(system, /no layer name, no heading, no note about your choice/)
-    assert.match(system, /fits two layers, take the HIGHER one/)
-    assert.match(system, /YOUR REPLY IS THE NEW DRAFT/)
-    assert.match(system, /compare the draft and your reply statement by statement/)
-    assert.match(system, /Fix only the parts that fail one of these three/)
-    // The contract is the LAST block: a model uses the end of its context best.
-    assert.ok(
-      system.indexOf('YOUR REPLY IS THE NEW DRAFT') > system.indexOf('Before you finish, compare the draft'),
-      'the output contract comes after the checklist',
-    )
-    assert.match(system, /Adding a REQUIREMENT is your job; adding an ACTION is not/)
-    assert.match(system, /deleting or expiring logs/)
-    assert.match(system, /confirm whatever is unclear/)
     assert.equal(
-      /LAYER: (CONSERVATIVE|STANDARD|EXPAND)/.test(system),
-      false,
-      'the layer bodies are gone; the router describes them instead',
+      model.calls[0].system,
+      polishBlocks(false).map((block) => block.text).join('\n\n'),
+      'the system prompt is the stacked blocks and nothing else',
     )
     app.teardown()
   })
 
-  it('drops the missing-information line when the draft carries attachments', async () => {
+  // What each block has to SAY, one group per block, so a reworded rule fails
+  // in the test that names it rather than somewhere it merely happens to sit.
+  it('keeps each block saying the thing the prompt depends on', () => {
+    const byId = Object.fromEntries(polishBlocks(false).map((block) => [block.id, block.text]))
+    assert.match(byId.router, /FIRST, decide which layer/)
+    assert.match(byId.router, /two or more concrete requirements/)
+    assert.match(byId.router, /unclear which layer/)
+    assert.match(byId.router, /not by how short the draft is/)
+    assert.match(byId.router, /however short the draft is/)
+    assert.match(byId.router, /wants an answer rather than work/)
+    assert.match(byId.router, /IN YOUR HEAD ONLY and never in your reply/)
+    assert.match(byId.router, /fits two layers, take the HIGHER one/)
+    assert.match(byId.router, /no layer name, no heading, no note about your choice/)
+    assert.match(byId['no-actions'], /Adding a REQUIREMENT is your job; adding an ACTION is not/)
+    assert.match(byId['no-actions'], /deleting or expiring logs/)
+    assert.match(byId.missing, /confirm whatever is unclear/)
+    assert.match(byId['self-check'], /compare the draft and your reply statement by statement/)
+    assert.match(byId['self-check'], /Fix only the parts that fail one of these three/)
+    assert.match(byId.contract, /YOUR REPLY IS THE NEW DRAFT/)
+  })
+
+  it('leaves the clarifying block out when the draft carries attachments', async () => {
     const model = fakeModel()
     const app = await boot({ model })
     await postPolish(app.polishRoute(), { text: '看看这个', attachments: true })
-    assert.equal(/confirm whatever is unclear/.test(model.calls[0].system), false)
+    const missing = polishBlocks(false).find((block) => block.id === 'missing').text
+    assert.ok(
+      !model.calls[0].system.includes(missing),
+      'an attachment may already answer the question this block would ask',
+    )
     assert.match(model.calls[0].system, /FIRST, decide which layer/)
     app.teardown()
   })
+
 
   it('rejects a missing, blank, or non-string draft', async () => {
     const app = await boot({ model: fakeModel() })
