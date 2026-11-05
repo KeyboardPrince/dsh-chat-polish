@@ -2,8 +2,8 @@
  * dsh-chat-polish — Host half.
  *
  * Serves the composer's AI-polish seat: one POST route turns the chat draft
- * into a polished draft, and one small state file remembers which polish layer
- * it applies.
+ * into a polished draft. It stores nothing: the layer the rewrite needs is
+ * chosen by the model inside that one call.
  *
  * Structural facts that shape this file:
  *
@@ -15,9 +15,9 @@
  *    fetch route sees no Session identity. When the Client sends nothing, the
  *    profile default is used — the same fallback the composer itself has.
  *
- * 3. The state file lives under its own directory. It is not shared with any
- *    other plugin: two writers on one file was a corruption path once, and this
- *    plugin has no reason to touch another plugin's settings.
+ * 3. It keeps no state. There is no settings file, no route that reads one and
+ *    no watcher: a click is the only input, and the layer a rewrite needs is
+ *    chosen inside that same call.
  *
  * This package deliberately imports no `@deepseek-ai/*` dependency. A bundle
  * installed into a profile resolves its dependencies from the PROFILE, not from
@@ -27,32 +27,11 @@
  * @module dsh-chat-polish
  */
 
-import { readFileSync, watch } from 'node:fs'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
-
 /** Services this plugin hard-depends on. */
 export const inject = ['connection']
 
-/** State route: read the stored polish layer and write it back. */
-const STATE_ROUTE = '/api/dsh-chat-polish.state'
-
 /** The POST the composer's polish icon calls: draft in, polished draft out. */
 const POLISH_ROUTE = '/api/dsh-chat-polish.polish'
-
-/**
- * The layer the polish call rewrites a draft with.
- *
- * `auto` lets the model classify the draft and pick a layer itself; the other
- * three pin it. These identifiers are the stored form AND the request-level
- * override, so a per-click control can be added later without a second
- * vocabulary.
- */
-const POLISH_MODES = ['auto', 'conservative', 'standard', 'expand']
-
-/** The layer a fresh install, a missing field, or a bad value resolves to. */
-const DEFAULT_POLISH_MODE = 'auto'
 
 /**
  * Cap on a draft this route will polish. A polish rewrites the whole draft in
@@ -77,28 +56,6 @@ const EDIT_TIMEOUT_MS = 60000
 const MAX_RESULT_CHARS = MAX_POLISH_CHARS
 
 /**
- * How long the file watcher waits for edits to settle before re-reading.
- * Editors save in bursts (temp file, rename, metadata); every event would
- * otherwise trigger a synchronous read.
- */
-const WATCH_DEBOUNCE_MS = 250
-
-/** How long to wait before retrying an unwatchable state directory. */
-const WATCH_RETRY_MS = 1000
-
-/** DSH home, mirroring the Harness convention: env first, then `~/.dsh`. */
-function dshHome() {
-  const configured = process.env.DSH_HOME
-  if (typeof configured === 'string' && configured.length > 0) return configured
-  return join(homedir(), '.dsh')
-}
-
-/** Absolute path of the persisted state file. */
-function statePath() {
-  return join(dshHome(), 'dsh-chat-polish', 'settings.json')
-}
-
-/**
  * Number of characters a human would count, i.e. Unicode code points.
  *
  * Iterating a string yields code points, so a surrogate pair counts once while
@@ -112,173 +69,6 @@ function characterCount(value) {
   let count = 0
   for (const _ of value) count += 1
   return count
-}
-
-/**
- * Coerce arbitrary parsed JSON into a valid state object.
- *
- * A hand-edited or truncated file must not take the wand down: an invalid state
- * degrades to the default instead of throwing inside a route. Any field this
- * build no longer knows — an older file's show/hide flag, say — is ignored
- * rather than carried into the returned state.
- */
-function normalizeState(raw) {
-  if (raw === null || typeof raw !== 'object') return defaultState()
-  return {
-    // A hand-edited or stale file may name a layer this build does not have;
-    // the button must keep working, so anything unrecognized reads as 自动.
-    polishMode: POLISH_MODES.includes(raw.polishMode) ? raw.polishMode : DEFAULT_POLISH_MODE,
-  }
-}
-
-function defaultState() {
-  return { polishMode: DEFAULT_POLISH_MODE }
-}
-
-/**
- * Read persisted state synchronously.
- *
- * A single small file read at plugin activation (and again on watcher ticks).
- */
-function readState() {
-  try {
-    return normalizeState(JSON.parse(readFileSync(statePath(), 'utf8')))
-  } catch {
-    // Missing file, unreadable file, or malformed JSON all mean "no stored
-    // preference yet" — not an error worth failing plugin activation over.
-    return defaultState()
-  }
-}
-
-/**
- * Serializes writes inside this process, and gives every write its own temp
- * file name.
- *
- * Both halves are needed, and they fix different failures:
- *
- *   - A SHARED temp name is what actually corrupts data. Two overlapping writes
- *     would each `writeFile` the same `${file}.tmp`, so the second one's bytes
- *     land on top of the first one's, and whichever `rename` runs last promotes
- *     that mixture to the real file.
- *   - The queue keeps the visible state monotonic within this process: without
- *     it, two saves could land in either order, so the file could end up
- *     holding the older of the two bodies even though the newer one returned
- *     later.
- */
-let writeQueue = Promise.resolve()
-
-/** Distinguishes this write's temp file from every other write's. */
-let writeCounter = 0
-
-/** Persist state atomically so a crash mid-write cannot truncate the file. */
-function writeState(state) {
-  const file = statePath()
-  const payload = `${JSON.stringify(state, null, 2)}\n`
-  const run = async () => {
-    await mkdir(dirname(file), { recursive: true })
-    const temporary = `${file}.${process.pid}.${writeCounter}.tmp`
-    writeCounter += 1
-    await writeFile(temporary, payload, 'utf8')
-    // rename(2) replaces the destination atomically; on Windows Node uses
-    // MoveFileEx with MOVEFILE_REPLACE_EXISTING, so this is still an overwrite.
-    await rename(temporary, file)
-  }
-  // Chain onto the previous write; a failed write must not poison the queue.
-  const settled = writeQueue.then(run, run)
-  writeQueue = settled.catch(() => {})
-  return settled
-}
-
-/**
- * Read persisted state for the WATCHER, which — unlike activation — has a live
- * state worth protecting.
- *
- * `readState()` above degrades a bad file to the default because plugin
- * activation cannot afford to throw. Reusing that answer here would be wrong:
- * an editor caught mid-save, or a hand edit with a typo, would silently reset a
- * choice the user never asked to change. So the distinction is between "the
- * file is gone" and "the file is unreadable":
- *
- *   - ENOENT is a deliberate act (the user deleted the file) → default.
- *   - Anything else (SyntaxError, EACCES, a transient half-written file) →
- *     `null`, meaning "no opinion"; the caller keeps the live state as-is.
- */
-function readStateLenient() {
-  try {
-    return { state: normalizeState(JSON.parse(readFileSync(statePath(), 'utf8'))) }
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      return { state: defaultState() }
-    }
-    return null
-  }
-}
-
-/**
- * Watch the state file for out-of-band edits and re-read it once settled.
- *
- * The watcher lives on the DIRECTORY, not the file: editors and this plugin's
- * own `rename()` replace the file rather than writing it in place, which can
- * invalidate a file handle watch, while a directory watch keeps firing.
- *
- * THE DIRECTORY MAY NOT EXIST YET. On a first run nothing has been written, so
- * `$DSH_HOME/dsh-chat-polish` is absent and `watch()` throws ENOENT. An
- * unwatchable directory is retried until it appears, and every failed attempt
- * to arm is bounded: the watcher either ends up armed or stops trying.
- *
- * Returns a disposer. A directory that never becomes watchable means the
- * hot-sync convenience is unavailable, never a failed activation.
- */
-function watchStateFile(onChange) {
-  const file = statePath()
-  const base = basename(file)
-  let timer = null
-  let retryTimer = null
-  let watcher = null
-  let disposed = false
-
-  const onEvent = (event, filename) => {
-    // `filename` can be null on some platforms; re-reading then is the
-    // conservative choice (a spurious read costs nothing).
-    if (filename !== null && filename !== base) return
-    if (timer !== null) clearTimeout(timer)
-    timer = setTimeout(() => {
-      timer = null
-      try {
-        const next = readStateLenient()
-        if (next !== null) onChange(next.state)
-      } catch {
-        // Never let a watcher tick propagate: the live state stays as-is.
-      }
-    }, WATCH_DEBOUNCE_MS)
-  }
-
-  const arm = () => {
-    // Idempotent: callers may arm again after a save created the directory.
-    if (disposed || watcher !== null) return
-    try {
-      watcher = watch(dirname(file), { persistent: false }, onEvent)
-    } catch {
-      watcher = null
-      if (retryTimer === null) {
-        retryTimer = setTimeout(() => {
-          retryTimer = null
-          arm()
-        }, WATCH_RETRY_MS)
-      }
-    }
-  }
-
-  arm()
-
-  const dispose = () => {
-    disposed = true
-    if (timer !== null) clearTimeout(timer)
-    if (retryTimer !== null) clearTimeout(retryTimer)
-    watcher?.close()
-  }
-  dispose.arm = arm
-  return dispose
 }
 
 /** JSON response helper. `Response.json` is available on Node 18+. */
@@ -603,46 +393,18 @@ const POLISH_DISPATCH = [
   'When it is unclear which layer fits, use the CONSERVATIVE layer.',
 ].join('\n')
 
-/** Layer A: restructure only. */
-const POLISH_LAYER_CONSERVATIVE = [
-  'LAYER: CONSERVATIVE. Restructure only; this layer never adds information.',
-  'Complete pronouns and references ("this error" -> "the error below"), split unreadable sentences, fix typos and punctuation, and keep structure the draft already had.',
-  'No new requirements, facts, bullets, examples or sentences: a one-line request stays a one-line request, close to the original length.',
-].join('\n')
-
 /**
- * Layer S: restructure plus an output form, and nothing else.
- *
- * The gap this fills: CONSERVATIVE adds nothing, so a short request stays a
- * short request, and EXPAND jumps straight to edge cases, error handling and
- * verification the user never asked for. STANDARD is allowed to pin down the
- * shape of the answer — the format and where the result goes — and stops there.
- */
-const POLISH_LAYER_STANDARD = [
-  'LAYER: STANDARD. Restructure as the conservative layer does, and you may also state the OUTPUT FORM the task needs: what format the result should take and where it should be placed (a file, a code block, an inline answer).',
-  'Do NOT add robustness requirements: no edge cases, no error handling, no verification or test steps. Do not invent specifics: file names, versions, numbers, paths, libraries, parameter values; never make a choice that belongs to the user.',
-].join('\n')
-
-/**
- * The missing-information line, stacked whenever the STANDARD or EXPAND layer
- * can run.
+ * The missing-information line, stacked on every request.
  *
  * The user's choice here was explicit: when the draft leaves something out,
  * do not guess a default — put one short line in the draft addressed to the
- * assistant, so IT asks instead of building on an invented assumption. The
- * line is scoped to the layers that may add requirements (standard, expand, and
- * `auto` when it routes to either): the conservative layer adds nothing, so it
- * has nothing to clarify.
+ * assistant, so IT asks instead of building on an invented assumption. The line
+ * itself is scoped to the standard and expand layers: the conservative layer
+ * adds nothing, so it has nothing to clarify, and the router may pick it during
+ * the same call.
  */
 const POLISH_MISSING_INFO =
   'When following the STANDARD or EXPAND layer and the draft lacks something the task cannot run without ("this error" with no error, no system, no file, no version): do not guess and do not invent it. End the draft with ONE short line addressed to the assistant, in the draft\'s language, asking it to confirm whatever is unclear before starting. No heading, no question to the user.'
-
-/** Layer B: general requirements allowed, invented specifics not. */
-const POLISH_LAYER_EXPAND = [
-  'LAYER: EXPAND. You may add the general quality requirements any competent engineer would ask for (output format, edge cases, error handling, how it will be verified) and may arrange several existing requests as task / requirements / output.',
-  'Never invent specifics: file names, versions, numbers, paths, libraries, parameter values. Never make a choice that belongs to the user.',
-  'Keep the user\'s own wording where it already says something.',
-].join('\n')
 
 /**
  * The floor under the layers that may add requirements.
@@ -657,10 +419,9 @@ const POLISH_LAYER_EXPAND = [
  * what this plugin is for. Only steps that act on data or a running system are
  * out, and only when the draft never asked for them.
  *
- * Stacked wherever requirements may be added: `standard`, `expand`, and
- * `auto`, which picks its layer at rewrite time and can land on expand. The
- * conservative layer adds nothing, so the rule is inert there and is left out,
- * the same way the missing-information line is.
+ * Stacked on every request: the router picks the layer during the same call, so
+ * the conservative case cannot be told apart in advance, and the rule is inert
+ * when the draft lands there.
  */
 const POLISH_NO_ACTIONS = [
   'Adding a REQUIREMENT is your job; adding an ACTION is not. Never add a step the draft never asked for that acts on data or a running system: deleting or expiring logs, clearing or rewriting rows, overwriting files, changing live settings, deploying or restarting anything.',
@@ -668,8 +429,8 @@ const POLISH_NO_ACTIONS = [
 ].join('\n')
 
 /**
- * The de-AI block, stacked in every layer because the draft decides whether it
- * bites: a task draft is mostly unaffected, while a paragraph written for a
+ * The de-AI block, stacked on every request because the draft decides whether
+ * it bites: a task draft is mostly unaffected, while a paragraph written for a
  * human loses its template wording. The word list is a signal, not a ban list —
  * the Humanizer-zh skill this is distilled from is emphatic that a hit is not
  * a verdict, and that engineering terms keep their meaning.
@@ -696,32 +457,23 @@ const POLISH_SELF_CHECK = [
 ].join('\n')
 
 /**
- * Compose the polish system prompt for one layer.
+ * Compose the polish system prompt.
  *
- * @param {string} mode - one of {@link POLISH_MODES}.
+ * Every request carries the router, because the layer is decided inside this
+ * same call: there is no second request that could carry a chosen one.
+ *
  * @param {boolean} [attachments] - whether the draft carries attachments.
  * @returns {string} the system prompt to send.
  */
-function polishSystemPrompt(mode, attachments = false) {
-  const blocks = [POLISH_CORE_RULES, POLISH_PASTE_RULE]
-  if (mode === 'conservative') {
-    blocks.push(POLISH_LAYER_CONSERVATIVE)
-  } else if (mode === 'standard') {
-    blocks.push(POLISH_LAYER_STANDARD)
-  } else if (mode === 'expand') {
-    blocks.push(POLISH_LAYER_EXPAND)
-  } else {
-    blocks.push(POLISH_DISPATCH)
-  }
-  // Every layer but conservative may add requirements, so every one but
-  // conservative gets the missing-information floor — `auto` included, because
-  // it routes to standard or expand. An attachment may already hold the missing
-  // information, and telling the assistant "ask me" next to a screenshot that
-  // answers it would be wrong.
-  if (mode !== 'conservative' && attachments !== true) blocks.push(POLISH_MISSING_INFO)
-  // Same reason as the missing-information line: a layer that adds nothing
-  // has nothing to be stopped from adding.
-  if (mode !== 'conservative') blocks.push(POLISH_NO_ACTIONS)
+function polishSystemPrompt(attachments = false) {
+  const blocks = [POLISH_CORE_RULES, POLISH_PASTE_RULE, POLISH_DISPATCH]
+  // The missing-information line cannot be scoped to a layer up front — the
+  // router picks one during this call — so the block names the layers it
+  // belongs to and a draft that lands on the conservative layer ignores it. An
+  // attachment may already hold the missing information, and telling the
+  // assistant "ask me" next to a screenshot that answers it would be wrong.
+  if (attachments !== true) blocks.push(POLISH_MISSING_INFO)
+  blocks.push(POLISH_NO_ACTIONS)
   blocks.push(POLISH_DEAI)
   blocks.push(POLISH_SELF_CHECK)
   return blocks.join('\n\n')
@@ -770,15 +522,6 @@ function readPolishRequest(request) {
               : null,
         }
       }
-      // A request-level layer override, so a per-click control can be added
-      // later without touching this contract.
-      let mode = null
-      if (body.mode !== undefined && body.mode !== null) {
-        if (!POLISH_MODES.includes(body.mode)) {
-          throw badRequest(`"mode" must be one of ${POLISH_MODES.join(', ')}`)
-        }
-        mode = body.mode
-      }
       // Whether the draft carries attachments. Only the CLIENT can know: the
       // Host fetch route sees no Session. A missing flag means "none", which
       // is the safe default — the missing-information half-sentence is the
@@ -790,7 +533,7 @@ function readPolishRequest(request) {
         }
         attachments = body.attachments
       }
-      return { text: body.text, selection, mode, attachments }
+      return { text: body.text, selection, attachments }
     })
 }
 
@@ -841,10 +584,10 @@ function polishChatWrapper(original, polished) {
  * instruction and its own output cap.
  *
  * @param {{ llm: any, agentDefaultModel: any }} llmCtx
- * @param {{ text: string, selection: { provider: string, model: string, effort: string | null } | null, mode: string, attachments: boolean }} input
+ * @param {{ text: string, selection: { provider: string, model: string, effort: string | null } | null, attachments: boolean }} input
  * @returns {Promise<string>} the polished draft
  */
-async function polishDraft(llmCtx, { text, selection, mode, attachments }, signal = null) {
+async function polishDraft(llmCtx, { text, selection, attachments }, signal = null) {
   const picked = selection ?? llmCtx.agentDefaultModel.currentSelection()
   const provider = picked?.provider
   const model = picked?.model
@@ -862,14 +605,13 @@ async function polishDraft(llmCtx, { text, selection, mode, attachments }, signa
     const { efforts: supported } = await modelEfforts(llmCtx, provider, model)
     effort = supported.includes(selection.effort) ? selection.effort : null
   }
-  const layer = POLISH_MODES.includes(mode) ? mode : DEFAULT_POLISH_MODE
   const suggestion = await rewritePrompt(llmCtx, {
     prompt: text,
     instruction: 'Polish this draft so it reads as one clear, complete message; keep my intent and language.',
     override: { provider, model },
     effort,
     signal,
-    system: polishSystemPrompt(layer, attachments === true),
+    system: polishSystemPrompt(attachments === true),
     maxChars: MAX_RESULT_CHARS,
   })
   // The wrapper check is the code-level net under the system prompt: a model
@@ -884,40 +626,9 @@ async function polishDraft(llmCtx, { text, selection, mode, attachments }, signa
 }
 
 /**
- * Validate and normalize an incoming update body.
- *
- * Validation is deliberately strict and total: the route is the only writer,
- * and a partially applied state would be confusing rather than merely wrong.
- * Unknown fields are ignored — the state file drops them on the next save.
- */
-function readUpdate(request, current) {
-  return request
-    .json()
-    .catch(() => {
-      throw badRequest('body is not valid JSON')
-    })
-    .then((body) => {
-      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
-        throw badRequest('body must be a JSON object')
-      }
-      const next = { ...current }
-      if (body.polishMode !== undefined) {
-        if (!POLISH_MODES.includes(body.polishMode)) {
-          throw badRequest(`"polishMode" must be one of ${POLISH_MODES.join(', ')}`)
-        }
-        next.polishMode = body.polishMode
-      }
-      return normalizeState(next)
-    })
-}
-
-/**
  * @param {import('cordis').Context} ctx
  */
 export function apply(ctx) {
-  // Plugin-local mutable state, mirrored to disk on every accepted write.
-  let state = readState()
-
   /**
    * The injected optional services (`llm`, `agentDefaultModel`) once they
    * exist, or `null` in a profile with no model configured. The polish route
@@ -940,19 +651,8 @@ export function apply(ctx) {
     })
   }
 
-  // Hot-sync: hand edits to settings.json reach the live state without a
-  // reload. The factory form matters: effect() runs its factory immediately,
-  // and watchStateFile's RETURN VALUE is the disposer — passing it directly
-  // would execute the disposer as the factory and close the watcher at
-  // activation.
-  const stopWatching = ctx.effect(
-    () => watchStateFile((next) => (state = next)),
-    'dsh-chat-polish: state file watcher',
-  )
-
-  // Route plumbing shared by both endpoints: wrap the handler so a rejected
-  // body or an I/O failure becomes a structured JSON error instead of an
-  // opaque 500 page.
+  // Route plumbing: wrap the handler so a rejected body or a failed model call
+  // becomes a structured JSON error instead of an opaque 500 page.
   const respond = async (handler) => {
     try {
       return await handler()
@@ -961,41 +661,6 @@ export function apply(ctx) {
       return json(body, status)
     }
   }
-
-  // The Client half's channel to the stored polish layer. `connection.fetch` applies
-  // the Host/Origin fence and the browser-session cookie, so these routes need
-  // no token handling of their own.
-  ctx.connection.fetch.register({
-    path: STATE_ROUTE,
-    methods: ['GET', 'POST'],
-    requestBody: 'buffered',
-    fetch: (request) =>
-      respond(async () => {
-        if (request.method === 'GET') {
-          return json({
-            ok: true,
-            state,
-            meta: {
-              path: statePath(),
-              // The cap the button checks before sending, so a client that
-              // just loaded the page and the route agree on the limit.
-              maxChars: MAX_POLISH_CHARS,
-              modes: POLISH_MODES,
-            },
-          })
-        }
-
-        const next = await readUpdate(request, state)
-        await writeState(next)
-        // Commit to memory only AFTER the durable write succeeds, so a failed
-        // write can never leave the live state ahead of the stored one.
-        state = next
-        // The write is what creates the state directory on a first run; arm the
-        // watcher now rather than making the user wait for the retry tick.
-        stopWatching.arm?.()
-        return json({ ok: true, state })
-      }),
-  })
 
   // The composer's polish icon calls this with the chat draft. The Client
   // shows no process block, so the answer is one JSON body, not a stream.
@@ -1009,15 +674,12 @@ export function apply(ctx) {
     fetch: (request) =>
       respond(async () => {
         if (!modelServices) throw failed('model services are not available', 'unavailable')
-        const { text, selection, mode, attachments } = await readPolishRequest(request)
-        // Request override first, then the stored layer: a per-click control
-        // can write one later without touching this contract.
+        const { text, selection, attachments } = await readPolishRequest(request)
         const polished = await polishDraft(
           modelServices,
           {
             text,
             selection,
-            mode: mode ?? state.polishMode,
             attachments,
           },
           request?.signal ?? null,

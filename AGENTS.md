@@ -5,18 +5,16 @@ Guidance for AI agents working in this repository.
 ## What this repo is
 
 `@local/dsh-chat-polish`, a DeepSeek Harness bundle. It adds an **AI 润色** seat
-to the chat composer, whose icon's menu picks the polish layer. It was split out
-of `dsh-prompt-editor`, which used to carry both this feature and the
-global-prompt editor; the two are now independent packages with independent
-state files.
+to the chat composer: one click rewrites the draft in place, and the model picks
+the layer that rewrite needs. It was split out of `dsh-prompt-editor`, which
+used to carry both this feature and the global-prompt editor.
 
-- `index.js` — Host half: the state route (`.state`) and the polish route
-  (`.polish`), plus the polish rule sets and the model-call core.
-- `client.js` — Client half: the composer seat in `conversation.input.right`, the
-  mode menu that a right click (or the Menu key / Shift+F10) opens on its icon,
-  and the locale dictionaries, loaded through `window.__ModuleLoader__` against
-  the browser module table.
-- State lives at `$DSH_HOME/dsh-chat-polish/settings.json`.
+- `index.js` — Host half: the polish route (`.polish`), the polish rule sets and
+  the model-call core.
+- `client.js` — Client half: the composer seat in `conversation.input.right`, and
+  the locale dictionaries, loaded through `window.__ModuleLoader__` against the
+  browser module table.
+- The plugin keeps no state: no settings file and no route that reads one.
 
 Read `README.md` for behaviour, `docs/agents/domain.md` for where the domain docs
 and decision records live, and `docs/dsh-ui-spec.md` before touching anything
@@ -42,9 +40,6 @@ before "fixing" any of them:
 - **The Host half registers no system-prompt section and injects no
   `systemPrompt`.** That absence is what makes the package independent: the Host
   test activates it on a stub context that has only `connection`.
-- **The state file is this plugin's own.** Do not move its one field into
-  another plugin's settings file: two writers on one file is the corruption path
-  the original repo already fixed once.
 - **The result cap and the draft cap are the same number.** `MAX_POLISH_CHARS`
   bounds what the button sends and what the route will hand back, so a polish
   that legitimately expanded is not rejected by a smaller limit hiding behind it.
@@ -57,12 +52,6 @@ before "fixing" any of them:
   under them for the chat-reply failure mode. Adding a rule means adding it to a
   block, not to a caller.
 - **`engines.dsh` is the only compatibility declaration in this package.**
-- **The mode menu's panel is `fixed`, opens upward from the icon, and
-  corrects its placement by measured delta.** All three look like
-  simplifications waiting to be undone, and all three were real bugs (see the
-  comments in `client.js`). It opens upward because its anchor is the composer
-  icon in the bottom row, where a downward panel lands past the bottom of the
-  window.
 - **The composer seat's hooks stay above the empty-draft early return.** A hook
   after a conditional return changes the hook count the moment the draft
   empties (a send clears it), React throws, and the slot error boundary
@@ -92,8 +81,8 @@ See `docs/agents/domain.md`.
 
 Everything visible in the composer follows `docs/dsh-ui-spec.md`: the host's own
 tokens, metrics, controls and copy patterns. The polish icon and its undo arrow
-are field-for-field copies of the host's round chip buttons, and the mode menu is
-a copy of the host's radio menu — change them only after re-measuring the host.
+are field-for-field copies of the host's round chip buttons — change them only
+after re-measuring the host.
 
 ## Keeping up with DSH
 

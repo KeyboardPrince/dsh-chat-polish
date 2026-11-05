@@ -3,9 +3,8 @@
  *
  * One surface, about one click: the composer's magic-wand seat
  * (`conversation.input.right`), which replaces the draft in place and offers
- * one undo. A right click (or the Menu key / Shift+F10) on the icon opens the
- * layer menu instead. It is registered whenever the draft has text — there is
- * no Settings page and no show/hide switch.
+ * one undo. It is registered whenever the draft has text — there is no Settings
+ * page and no switch that can hide it.
  *
  * Everything rendered here uses theme tokens only, and imports no Harness
  * Client package: this module is loaded by `window.__ModuleLoader__` against
@@ -17,18 +16,15 @@ window.__ModuleLoader__.load({
   id: '@local/dsh-chat-polish',
   factory(require) {
     const React = require('react')
-    const { createElement: h, useCallback, useEffect, useLayoutEffect, useRef, useState } = React
+    const { createElement: h, useCallback, useEffect, useRef, useState } = React
 
     /** Document-relative, so it survives a non-root mount prefix. */
-    const STATE_ROUTE = 'api/dsh-chat-polish.state'
     const POLISH_ROUTE = 'api/dsh-chat-polish.polish'
 
     /**
      * Cap on a draft the polish button will send. Must equal the Host's
-     * MAX_POLISH_CHARS (the route's GET reports it as `meta.maxChars`, but the
-     * first click may happen before that answer arrives): the button checks
-     * first so the user gets the notice without a round trip the route would
-     * reject anyway.
+     * MAX_POLISH_CHARS: the button checks first so the user gets the notice
+     * without a round trip the route would reject anyway.
      */
     const MAX_POLISH_CHARS = 8000
 
@@ -66,12 +62,6 @@ window.__ModuleLoader__.load({
         polishCancelled: 'Polish cancelled.',
         polishUndo: 'Undo polish',
         polishUndone: 'Undone. The draft is back to what it was before polishing.',
-        polishModeMenu: 'Polish mode',
-        polishModeAuto: 'Auto',
-        polishModeConservative: 'Conservative',
-        polishModeStandard: 'Standard',
-        polishModeExpand: 'Expand',
-        polishModeSaveFailed: 'Could not save the polish mode. The previous one is still in use.',
       },
       zh: {
         polish: 'AI 润色',
@@ -85,12 +75,6 @@ window.__ModuleLoader__.load({
         polishCancelled: '已取消润色。',
         polishUndo: '撤销润色',
         polishUndone: '已撤销,输入框回到润色前的内容。',
-        polishModeMenu: '润色档位',
-        polishModeAuto: '自动',
-        polishModeConservative: '保守',
-        polishModeStandard: '标准',
-        polishModeExpand: '扩写',
-        polishModeSaveFailed: '换档失败,还是原来的档。',
       },
     }
 
@@ -104,352 +88,6 @@ window.__ModuleLoader__.load({
       let count = 0
       for (const _ of String(value)) count += 1
       return count
-    }
-
-    /**
-     * How the mode menu's panel is placed: right-aligned to its anchor, its
-     * bottom edge 4px ABOVE the anchor, never closer than 12px to a viewport
-     * edge, and never taller than 360px before it scrolls.
-     *
-     * The host's own menus open 4px BELOW their anchor. This one cannot: it
-     * hangs off the composer icon in the bottom row, where the space below is
-     * the window edge, so a downward panel put most of its rows past the
-     * bottom of the window.
-     */
-    const MENU_MARGIN = 12
-    const MENU_GAP = 4
-    const MENU_MAX_HEIGHT = 360
-    /**
-     * How short a panel may get before it stops shrinking. The icon sits low,
-     * so the room above it decides the cap; a panel squeezed to one row would
-     * be useless, so it never goes below this before it scrolls instead.
-     */
-    const MENU_MIN_HEIGHT = 96
-
-    /** Shared inline styles, copied from the host's own controls. */
-    const S = {
-      /**
-       * The host's own menu panel: the menu fill over a 40px backdrop blur,
-       * the large radius, the 4px padding and the prominent elevation that
-       * already carries the panel's hairline.
-       *
-       * `position: fixed` is load-bearing. The plugin cannot portal (no
-       * `react-dom`), and an `absolute` panel would be positioned and clipped
-       * by whatever ancestor the composer happens to give the seat; a panel
-       * wider than its trigger would lose its left edge — padding and the first
-       * characters of every row.
-       */
-      menuPanel: {
-        position: 'fixed',
-        zIndex: 1100,
-        display: 'flex',
-        flexDirection: 'column',
-        minWidth: 144,
-        maxWidth: 'min(360px, calc(100vw - 32px))',
-        maxHeight: `min(${MENU_MAX_HEIGHT}px, calc(100vh - 96px))`,
-        overflowY: 'auto',
-        // The host's own answer to a scrollbar resizing the box it appears in:
-        // every one of its scroll regions reserves the gutter.
-        scrollbarGutter: 'stable',
-        padding: 4,
-        border: 0,
-        borderRadius: 'var(--dsw-radius-lg)',
-        background: 'var(--dsw-menu-surface-fill, var(--dsw-alias-bg-overlay))',
-        backdropFilter: 'var(--dsw-menu-backdrop-filter, none)',
-        boxShadow: 'var(--dsw-elevation-prominent)',
-        // The hairline inside `--dsw-elevation-prominent` reads THIS token,
-        // and the host raises it to the L3 border inside a dark theme.
-        '--dsw-elevation-stroke-color': 'var(--dsw-alias-border-l3)',
-      },
-      /**
-       * Where the panel sits for the one frame before it has been measured:
-       * laid out (so it has a size to measure) but invisible.
-       */
-      menuPanelHidden: {
-        visibility: 'hidden',
-        left: 0,
-        top: 0,
-      },
-      /**
-       * One row of a dropdown panel: a medium radius, 34 minimum height, 6x8
-       * padding and 13/20 text. The hover fill is the host's own interactive
-       * fill, and the chosen row is marked by the check mark, not by a fill.
-       */
-      menuItem: {
-        display: 'flex',
-        alignItems: 'center',
-        gap: 6,
-        width: '100%',
-        minHeight: 34,
-        padding: '6px 8px',
-        border: 'none',
-        borderRadius: 'var(--dsw-radius-md)',
-        background: 'transparent',
-        color: 'var(--dsw-alias-label-primary)',
-        font: 'inherit',
-        fontSize: 13,
-        lineHeight: '20px',
-        textAlign: 'left',
-        cursor: 'pointer',
-      },
-      menuItemOn: {
-        background: 'var(--dsw-alias-interactive-bg-hover)',
-      },
-    }
-
-    /**
-     * The polish layers, in the order the menu lists them.
-     *
-     * Kept in step with the Host's `POLISH_MODES`, which the state route
-     * publishes as `meta.modes`. Duplicated for the same reason as
-     * MAX_POLISH_CHARS above: the menu must render before the state GET
-     * resolves, so it cannot wait to learn the list from the route.
-     */
-    const POLISH_MODE_IDS = ['auto', 'conservative', 'standard', 'expand']
-
-    /** The short name of each polish layer, as shown in the menu. */
-    const POLISH_MODE_LABEL = {
-      auto: 'polishModeAuto',
-      conservative: 'polishModeConservative',
-      standard: 'polishModeStandard',
-      expand: 'polishModeExpand',
-    }
-
-    /**
-     * The host's own primitive menu, as the polish icon opens it.
-     *
-     * It owns no trigger of its own: the composer's magic-wand chip IS the
-     * trigger, and the chip's `contextmenu` / menu-key handling is what opens
-     * this panel. That split is the point — the menu used to be welded to a
-     * Settings-row dropdown trigger, and the Settings page is gone.
-     *
-     * It still behaves like the host's own menu: Escape closes and hands focus
-     * back to the anchor, the arrows walk the options and wrap, a press
-     * outside closes, and opening lands focus on the row that is already
-     * chosen.
-     *
-     * A native `<select>` cannot be made to look like this: the popup layer is
-     * drawn by the platform, so its square corners, blue highlight bar and
-     * missing check mark are not reachable from CSS at all.
-     */
-    const ModeMenu = function ModeMenu({ anchorRef, open, ariaLabel, value, options, onSelect, onClose }) {
-      const [hovered, setHovered] = useState(null)
-      // `{ left, top, maxHeight }` in viewport coordinates: the panel is
-      // `fixed`, so its inline offsets ARE viewport offsets.
-      const [placement, setPlacement] = useState(null)
-      const menuRef = useRef(null)
-
-      /**
-       * Place the panel above the icon, then keep it there while the page
-       * moves.
-       *
-       * The panel is right-aligned to the anchor, its bottom edge 4px above the
-       * anchor's top, clamped to a 12px margin, and capped so it never grows
-       * past the room it has. A plain-JS Client half cannot portal — `react-dom`
-       * is not among the builtins it is given — and does not need one:
-       * `position: fixed` gives the panel the viewport as its coordinate space.
-       * It still measures where the panel already IS and corrects by the
-       * delta, because a transformed ancestor would make its containing block
-       * something other than the viewport.
-       */
-      useLayoutEffect(() => {
-        if (!open) {
-          setPlacement(null)
-          return
-        }
-        const place = () => {
-          const trigger = anchorRef.current
-          const menu = menuRef.current
-          if (!trigger || !menu) return
-          const rect = trigger.getBoundingClientRect()
-          // The VISIBLE viewport, not `window.innerWidth`: that one includes
-          // the vertical scrollbar's strip, which no rectangle can ever reach.
-          const viewportWidth = document.documentElement.clientWidth
-          const width = menu.offsetWidth
-          // The room ABOVE the icon, because the panel opens upward from it.
-          const room = Math.max(rect.top - MENU_GAP - MENU_MARGIN, MENU_MIN_HEIGHT)
-          const maxHeight = Math.min(MENU_MAX_HEIGHT, room)
-          const height = Math.min(menu.scrollHeight, maxHeight)
-          const left = Math.min(
-            Math.max(rect.right - width, MENU_MARGIN),
-            Math.max(viewportWidth - width - MENU_MARGIN, MENU_MARGIN),
-          )
-          const top = Math.max(rect.top - MENU_GAP - height, MENU_MARGIN)
-          // `left`/`top` are VIEWPORT coordinates; the inline pair is relative
-          // to the panel's OFFSET PARENT, and that is not always the trigger.
-          // So measure where the panel already is and move it by the delta.
-          const current = menu.getBoundingClientRect()
-          const next = {
-            left: (Number.parseFloat(menu.style.left) || 0) + (left - current.left),
-            top: (Number.parseFloat(menu.style.top) || 0) + (top - current.top),
-            maxHeight,
-          }
-          setPlacement((current) =>
-            current && current.left === next.left && current.top === next.top && current.maxHeight === next.maxHeight
-              ? current
-              : next,
-          )
-        }
-        place()
-        // Re-run every frame for as long as the menu is open; the state setter
-        // above is identity-checked, so a frame that changes nothing costs one
-        // measurement and no render.
-        let frame = typeof requestAnimationFrame === 'function'
-          ? requestAnimationFrame(function follow() {
-              place()
-              frame = requestAnimationFrame(follow)
-            })
-          : 0
-        window.addEventListener('scroll', place, true)
-        window.addEventListener('resize', place)
-        return () => {
-          if (frame) cancelAnimationFrame(frame)
-          window.removeEventListener('scroll', place, true)
-          window.removeEventListener('resize', place)
-        }
-      }, [open, anchorRef, onClose])
-
-      useEffect(() => {
-        if (!open) return
-        const items = () => [...(menuRef.current?.querySelectorAll('[role="menuitemradio"]') ?? [])]
-        const landing = items().find((item) => item.getAttribute('aria-checked') === 'true') ?? items()[0]
-        landing?.focus?.()
-        if (typeof landing?.scrollIntoView === 'function') landing.scrollIntoView({ block: 'nearest' })
-
-        const onKeyDown = (event) => {
-          if (event.key === 'Escape') {
-            onClose()
-            anchorRef.current?.focus()
-            return
-          }
-          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-          const list = items()
-          if (list.length === 0) return
-          event.preventDefault()
-          const at = list.indexOf(document.activeElement)
-          const step = event.key === 'ArrowDown' ? 1 : -1
-          const next = at === -1
-            ? (step === 1 ? 0 : list.length - 1)
-            : (at + step + list.length) % list.length
-          list[next].focus()
-        }
-        const onPointerDown = (event) => {
-          if (menuRef.current?.contains(event.target)) return
-          if (anchorRef.current?.contains(event.target)) return
-          onClose()
-        }
-        document.addEventListener('keydown', onKeyDown)
-        document.addEventListener('pointerdown', onPointerDown, true)
-        return () => {
-          document.removeEventListener('keydown', onKeyDown)
-          document.removeEventListener('pointerdown', onPointerDown, true)
-        }
-      }, [open, anchorRef, onClose])
-
-      const choose = (next) => {
-        onSelect(next)
-        onClose()
-        anchorRef.current?.focus()
-      }
-
-      if (!open) return null
-
-      return h(
-        'div',
-        {
-          ref: menuRef,
-          role: 'menu',
-          'aria-label': ariaLabel,
-          style: { ...S.menuPanel, ...(placement ?? S.menuPanelHidden) },
-        },
-        options.map((option) =>
-          h(
-            'button',
-            {
-              key: option.id,
-              type: 'button',
-              role: 'menuitemradio',
-              'aria-checked': option.id === value ? 'true' : 'false',
-              onClick: () => choose(option.id),
-              onMouseEnter: () => setHovered(option.id),
-              onMouseLeave: () => setHovered((current) => (current === option.id ? null : current)),
-              style: { ...S.menuItem, ...(hovered === option.id ? S.menuItemOn : null) },
-            },
-            // The host's own item label: it takes the rest of the row and
-            // clips, so a long value cannot push the check mark off.
-            h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, option.label),
-            option.id === value
-              ? h(
-                  'svg',
-                  { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true', style: { flex: 'none' } },
-                  h('path', {
-                    d: 'M2.25 8.5L5.49732 11.7473C5.90519 12.1552 6.57263 12.1344 6.95426 11.7018L13.75 4',
-                    stroke: 'currentColor',
-                    'strokeWidth': 1,
-                  }),
-                )
-              : null,
-          ),
-        ),
-      )
-    }
-
-    /**
-     * The remembered polish layer: the read on mount and the write one menu pick
-     * makes.
-     *
-     * Pulled out of the seat so the seat keeps one reason to change — the polish
-     * flow (request, undo, notices) — while the layer keeps its own. The state
-     * route is the only channel this half has to the stored value.
-     *
-     * A pick is not fire-and-forget. The check must not move before the write
-     * lands, or a failed save would show a layer the Host never stored (spec
-     * user stories 6 and 9), so the write is awaited and the check moves only on
-     * success; a failure leaves the previous layer checked and says so.
-     */
-    function usePolishMode({ notify, t }) {
-      const [mode, setMode] = useState('auto')
-      const notifyRef = useRef(notify)
-      const tRef = useRef(t)
-      notifyRef.current = notify
-      tRef.current = t
-
-      // The stored layer is read once per mount. A failed read leaves 自动 in
-      // place, and so does a value this build does not know.
-      useEffect(() => {
-        let cancelled = false
-        fetch(STATE_ROUTE, { headers: { accept: 'application/json' } })
-          .then((response) => (response.ok ? response.json() : null))
-          .then((body) => {
-            if (cancelled || body?.ok !== true) return
-            const stored = body.state?.polishMode
-            if (POLISH_MODE_IDS.includes(stored)) setMode(stored)
-          })
-          .catch(() => {})
-        return () => {
-          cancelled = true
-        }
-      }, [])
-
-      const chooseMode = useCallback(async (next) => {
-        try {
-          const response = await fetch(STATE_ROUTE, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ polishMode: next }),
-          })
-          const body = await response.json().catch(() => null)
-          if (!response.ok || body?.ok !== true) throw new Error('the layer write was rejected')
-          setMode(next)
-        } catch {
-          notifyRef.current?.(
-            'error',
-            tRef.current ? tRef.current('polishModeSaveFailed') : 'could not save the polish mode',
-          )
-        }
-      }, [])
-
-      return { mode, chooseMode }
     }
 
     /**
@@ -479,12 +117,6 @@ window.__ModuleLoader__.load({
       const selection = useProjection('modelSelection', (view) => view?.next ?? view?.lastUsed ?? null)
       const [busy, setBusy] = useState(false)
       const [undo, setUndo] = useState(null)
-      // With the Settings page gone this seat is the layer's only control, so
-      // the layer's read and write live in `usePolishMode` (a hook, so it sits
-      // above the empty-draft early return with every other hook); the menu
-      // itself belongs to the seat.
-      const { mode, chooseMode } = usePolishMode({ notify, t })
-      const [menuOpen, setMenuOpen] = useState(false)
       const polishRef = useRef(null)
       const abortRef = useRef(null)
       const notifyRef = useRef(notify)
@@ -620,9 +252,6 @@ window.__ModuleLoader__.load({
         setUndo(null)
       }, [undo, replaceDraft, t])
 
-      const openMenu = useCallback(() => setMenuOpen(true), [])
-      const closeMenu = useCallback(() => setMenuOpen(false), [])
-
       // Hover rides component state: the chip is inline-styled, and :hover
       // needs a stylesheet the plugin does not have. The hook sits ABOVE the
       // empty-draft early return — a hook after a conditional return changes
@@ -706,32 +335,7 @@ window.__ModuleLoader__.load({
             'aria-label': label,
             title: label,
             'aria-busy': busy ? 'true' : 'false',
-            // The layer is a value choice, so the icon opens the host-style
-            // radio menu on a right click or the menu key. A left click is the
-            // polish — EXCEPT with the menu open, where the trigger is its own
-            // toggle: a press closes the panel (host menu semantics) instead of
-            // both closing it and starting a polish. The host's own
-            // context-menu system is not used: its items carry action semantics
-            // only and cannot say which layer is the current one.
-            'aria-haspopup': 'menu',
-            'aria-expanded': menuOpen ? 'true' : 'false',
-            onContextMenu: (event) => {
-              event.preventDefault()
-              openMenu()
-            },
-            onKeyDown: (event) => {
-              if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
-                event.preventDefault()
-                openMenu()
-              }
-            },
-            onClick: () => {
-              if (menuOpen) {
-                closeMenu()
-                return
-              }
-              runPolish()
-            },
+            onClick: () => runPolish(),
             style: chipStyle('polish'),
             ...chipHandlers('polish'),
           },
@@ -788,18 +392,6 @@ window.__ModuleLoader__.load({
                 }),
               ),
         ),
-        h(ModeMenu, {
-          anchorRef: polishRef,
-          open: menuOpen,
-          ariaLabel: t?.('polishModeMenu') ?? 'Polish mode',
-          value: mode,
-          options: POLISH_MODE_IDS.map((id) => ({
-            id,
-            label: t?.(POLISH_MODE_LABEL[id]) ?? id,
-          })),
-          onSelect: chooseMode,
-          onClose: closeMenu,
-        }),
       )
     }
 

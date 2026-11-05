@@ -20,65 +20,41 @@ versioned and removed independently.
   pre-polish text until the next edit. Drafts over 8000 characters are refused
   with a notice, and a failure surfaces as an error notice with the draft
   untouched.
-- **Four polish modes, picked from the icon's menu.** A right click on the
-  magic-wand icon — or the Menu key, or Shift+F10 — opens a menu listing `auto`,
-  `conservative`, `standard` and `expand`, with the current one checked; a left
-  click is still the polish. The choice is stored as `polishMode` (default
-  `auto`) and the next click uses it. `auto` first decides what the draft is —
-  an instruction, a question, or prose written for a human — then rewrites it
-  that way, judging by what the result must satisfy rather than by how short the
-  draft is: prose, questions and requests that want an answer rather than work
-  get `conservative`, an ordinary task gets `standard`, and a task with two or
-  more concrete requirements, or one whose result must be run or verified, gets
-  `expand`.
-  `conservative` only restructures: it completes references, fixes grammar, but
-  adds no requirements, facts or sentences. `standard` restructures the same way
-  and may also pin down the output form — the format the result should take and
-  where it should go — but adds no robustness requirements: no edge cases, no
-  error handling, no verification. `expand` may add those general quality
-  requirements any competent engineer would ask for — requirements and
-  acceptance criteria, never a step that acts on data or a running system
-  (expiring logs, clearing rows, overwriting files, changing live settings). No
-  layer invents specifics such as file names, versions, paths or numbers, and
-  none makes a choice that belongs to the user. Every mode keeps pasted code, logs and quotes
-  byte-for-byte, strips AI-flavoured phrasing (a word list and the sentence
-  shapes that actually read as machine-written, distilled from the MIT-licensed
-  Humanizer-zh skill), and checks its own result against a fixed list before
-  answering. When `standard` or `expand` is in play — including `auto` when it
-  routes there — and the draft leaves out something the task cannot run without,
-  it does not guess: it ends the draft with one short line asking the assistant
-  to confirm the gap; that line is dropped when the draft carries attachments,
-  since the attachment may already answer it.
+- **The layer is chosen automatically.** One click sends the draft, and the
+  model decides what it is — an instruction, a question, or prose written for a
+  human — then rewrites it that way, judging by what the result must satisfy
+  rather than by how short the draft is: prose, questions and requests that want
+  an answer rather than work get the conservative treatment, an ordinary task
+  gets the standard one, and a task with two or more concrete requirements, or
+  one whose result must be run or verified, gets the expanded one. There is no
+  menu, nothing to remember, and nothing to configure.
+  The conservative layer restructures only: it completes references and fixes
+  grammar, but adds no requirements, facts or sentences. The standard layer
+  restructures the same way and may also pin down the output form — the format
+  the result should take and where it should go — but adds no robustness
+  requirements: no edge cases, no error handling, no verification. The expanded
+  layer may add those general quality requirements any competent engineer would
+  ask for — requirements and acceptance criteria, never a step that acts on data
+  or a running system (expiring logs, clearing rows, overwriting files, changing
+  live settings). No layer invents specifics such as file names, versions, paths
+  or numbers, and none makes a choice that belongs to the user. Every layer keeps
+  pasted code, logs and quotes byte-for-byte, strips AI-flavoured phrasing (a
+  word list and the sentence shapes that actually read as machine-written,
+  distilled from the MIT-licensed Humanizer-zh skill), and checks its own result
+  against a fixed list before answering. When the draft leaves out something the
+  task cannot run without, it does not guess: it ends the draft with one short
+  line asking the assistant to confirm the gap; that line is dropped when the
+  draft carries attachments, since the attachment may already answer it.
 - **It never touches the system prompt.** No section is registered and no
   assembly is read; the only model call this plugin makes is the one a click
   asks for.
-
-## Where state lives
-
-```
-$DSH_HOME/dsh-chat-polish/settings.json
-```
-
-The polish mode is the only remembered setting:
-`{ "polishMode": "auto" | "conservative" | "standard" | "expand" }`, written
-atomically. It is chosen from the magic-wand icon's menu. An unrecognized
-`polishMode` reads as `auto` rather than failing the plugin, and a save that
-omits the field keeps the stored value.
-
-Writes are serialized and each write uses its own temporary file, so two
-overlapping saves cannot interleave into a corrupt file. Hand edits to this file
-are picked up without a reload; the directory it lives in is watched, and a
-missing directory is retried until it appears (a first run has none).
-
-The file lives in its own directory on purpose: it is shared with no other
-plugin, because two writers on one settings file was a corruption path once.
 
 ## Layout
 
 | File | Role |
 |---|---|
-| `index.js` | Host: the state and polish routes, the polish rule sets, and the model-call core |
-| `client.js` | Client: the composer seat, the icon's mode menu, and the locale dictionaries |
+| `index.js` | Host: the polish route, the polish rule sets, and the model-call core |
+| `client.js` | Client: the composer seat and the locale dictionaries |
 | `cordis.patch.yml` | Inserts the single Host row; no section, so no `order` |
 | `locale/en.json`, `locale/zh.json` | Display metadata (title/description) |
 | `icon.svg` | Plugin Manager card icon |

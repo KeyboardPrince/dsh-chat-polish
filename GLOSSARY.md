@@ -1,8 +1,7 @@
 # dsh-chat-polish
 
 A single-context repository: one bundle, one idea — one click turns the chat
-draft into a clearer version of itself, and the plugin remembers exactly one
-setting: the layer that click applies.
+draft into a clearer version of itself, and the plugin remembers nothing.
 
 ## Language
 
@@ -12,20 +11,19 @@ clear, complete message and replaces the draft in place. The model and 思考档
 come from the session's model selection, not from a picker of its own.
 _Avoid_: AI 修改（that is the prompt editor's rewrite）、优化输入、改写
 
-**润色档位 / Polish mode**:
-Which rule set the composer's magic-wand button applies: `auto`, `conservative`,
-`standard` or `expand`, stored in the settings file as `polishMode`. The control
-the user touches is the icon's menu (right click, the Menu key, or Shift+F10);
-one setting's effect on a draft is a 档.
-_Avoid_: 润色层、level、AI 修改（那是 prompt editor 的改写）
+**润色档 / Polish layer**:
+How much a polish may add, in three steps: 保守 (`conservative`), 标准
+(`standard`) and 扩写 (`expand`). The model picks one inside the same call by
+reading the draft, so the user never chooses and nothing is remembered: there is
+no menu and no stored preference.
+_Avoid_: 润色模式、选档、档位设置、level
 
 **标准档 / Standard**:
-The middle 档 in the icon's menu, between 保守 and 扩写: it restructures like 保守
-and may also state the output form (the format the result should take, where it
-goes), but adds none of the robustness requirements 扩写 allows — no edge cases,
-error handling or verification. The code calls each 档's prompt rule block a
-*layer* (`LAYER: STANDARD`); that block implements the 档, it is not a synonym
-for it.
+The middle 档, between 保守 and 扩写: it restructures like 保守 and may also state
+the output form (the format the result should take, where it goes), but adds none
+of the robustness requirements 扩写 allows — no edge cases, error handling or
+verification. The prompt describes all three 档 in one router block; there are no
+per-档 blocks any more.
 _Avoid_: 中间档、默认档、标准层、润色层
 
 **润色稿 / Polished draft**:
