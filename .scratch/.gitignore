@@ -17,5 +17,7 @@
 !chat-polish/**
 !polish-modes/
 !polish-modes/**
+!polish-prompt/
+!polish-prompt/**
 !polish-layers/
 !.gitignore
