@@ -181,7 +181,15 @@ describe('polish route', () => {
     // The polish instruction rides the user message; the system prompt is the
     // polish rule set, not some other task's.
     assert.match(model.calls[0].system, /polish and expand/i)
-    assert.match(model.calls[0].messages[0].content, /这个报错啥意思/)
+    const user = model.calls[0].messages[0].content
+    assert.match(user, /这个报错啥意思/)
+    // The draft is the first thing the model reads and the output directive is
+    // the last: a replacement call is decided by the end of its context.
+    assert.ok(
+      user.indexOf('这个报错啥意思') < user.indexOf('Polish this draft'),
+      'the draft comes before the instruction',
+    )
+    assert.match(user, /Output the finished draft and nothing else\.$/)
     app.teardown()
   })
 

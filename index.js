@@ -249,8 +249,8 @@ async function runCall(llmCtx, options, signal = null) {
  * through `ctx.llm.stream()`, so provider credentials, billing and the
  * `llm/stream` waterfall all stay on the harness's own path.
  *
- * The system prompt is the polish rule set for one layer; `maxChars` bounds the
- * RESULT, and validation happens here before the text is handed back.
+ * The system prompt is the polish rule set; `maxChars` bounds the RESULT, and
+ * validation happens here before the text is handed back.
  *
  * @param {{ llm: any, agentDefaultModel: any }} llmCtx
  * @param {{ prompt: string, instruction: string, system: string, maxChars: number, override?: { provider: string, model: string } | null, effort?: string | null }} input
@@ -280,7 +280,12 @@ async function rewritePrompt(
     messages: [
       {
         role: 'user',
-        content: `Requested change:\n${instruction}\n\nCurrent prompt:\n${prompt}`,
+        // The draft comes FIRST and the output directive LAST. A model uses
+        // the ends of its context best, and this call is a replacement: the
+        // reply IS the new draft. With the instruction last and the draft
+        // before it, the last thing read about the task was the instruction and
+        // the last thing read at all was the user's own text.
+        content: `My draft:\n${prompt}\n\n${instruction}\n\nOutput the finished draft and nothing else.`,
       },
     ],
   }
