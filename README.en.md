@@ -1,0 +1,77 @@
+<p align="center">
+  <img src="icon.svg" alt="dsh-chat-polish" width="80">
+</p>
+
+<p align="center">
+  <a href="README.md">中文</a> | <strong>English</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/KeyboardPrince/dsh-chat-polish/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/KeyboardPrince/dsh-chat-polish?style=flat-square&color=eab308"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"></a>
+</p>
+
+# dsh-chat-polish
+
+A DeepSeek Harness plugin: **a sparkle button in the chat composer**. One click rewrites the draft you typed into a clear, complete message and puts it back in the box.
+
+No menu, no settings, nothing stored — the model decides which layer the draft needs inside that same call.
+
+## What it does
+
+- **It picks the layer itself.** One click sends the draft; the model first decides what it is — a question, prose written for a human, or a task — and rewrites it that way. The test is what the result must satisfy, not how short the draft is: a question, or a request that wants an answer rather than work, gets the **conservative** treatment; an ordinary task gets the **standard** one; a task with two or more concrete requirements, or one whose result must be run or verified, gets the **expanded** one.
+  - **Conservative** restructures only: it completes references and fixes grammar, and adds no requirements, facts or sentences.
+  - **Standard** does the same and may also state the output form — what the result should look like and where it goes — but adds no robustness requirements: no edge cases, no error handling, no verification.
+  - **Expanded** may add the quality requirements any competent engineer would ask for, meaning requirements and acceptance criteria. It will not add a step that acts on data or a running system: expiring logs, clearing rows, overwriting files, changing live settings.
+  - No layer invents specifics (file names, versions, paths, numbers), and none makes a decision that belongs to you.
+- **Pasted material survives character for character.** Code, logs, stack traces, quotes, paths and URLs are kept exactly as pasted; only your own words around them are rewritten.
+- **AI-flavoured writing is stripped.** A word list plus the sentence shapes that read as machine-written (the vague "not X but Y", three-item padding, dashes faking suspense, customer-service sign-offs, empty closing wishes), distilled from the MIT-licensed Humanizer-zh skill.
+- **It asks instead of guessing.** When the draft leaves out something the task cannot run without, it appends one short line asking the assistant to confirm the gap rather than inventing a premise. That line is dropped when the draft carries attachments, since the attachment may already answer it.
+- **It checks its own result.** Three assertions: every fact, negation and condition of the draft is still there; nothing in the reply is absent from the draft; every pasted block is identical. Only what fails those three gets rewritten.
+
+## Behaviour
+
+- The icon appears only while the draft has text.
+- One click starts a polish; **a second click cancels** the call in flight.
+- The result **replaces the draft in place**; an undo arrow appears beside it and restores the pre-polish text until the next edit.
+- If you edit the draft while the call is in flight, the result lands as a notice instead of overwriting it.
+- Drafts over 8000 characters are refused with a notice.
+- A failure surfaces as an error notice and leaves the draft untouched.
+- The model and its reasoning effort follow the session's model selector; when the client reports nothing, the profile default is used.
+
+## Install
+
+### Plugin market / plugin manager
+
+Search the plugin market for the package name **`dsh-chat-polish`**. On the desktop app the plugin manager's `install_bundle` works too, with this package's directory as the target.
+
+### Command line
+
+For a profile the CLI owns (`web`, `tui`, `headless` or a custom one):
+
+```console
+dsh plugin --profile web add dsh-chat-polish
+```
+
+`dsh plugin --profile <name> <args…>` is a pnpm passthrough, so it needs a working `pnpm` on `PATH`.
+
+## Compatibility
+
+`engines.dsh` in `package.json` (`>=0.2.1-rc.2 <0.3.0-0`) is the only compatibility declaration, and the Harness reads it directly. Once `engines.dsh` is declared, DSH `peerDependencies` are ignored for compatibility, so do not add a second copy of the rule.
+
+This plugin registers **no system-prompt section** and hard-depends on **`connection`** alone — that is what makes it independently installable and removable.
+
+## Development
+
+```bash
+npm run test:host        # Host half; needs no dependencies
+npm install && npm test  # adds the Client half (jsdom + React)
+```
+
+The Host suite drives the real `index.js` against a stub cordis context and asserts that it activates on a context with **no** `systemPrompt`. The Client suite renders the real `client.js` through a stub `window.__ModuleLoader__` with real React; without the devDependencies it **skips** rather than failing.
+
+Coding conventions live in `AGENTS.md`, the project's terms in `GLOSSARY.md`, and the measured evidence behind every prompt rule in `.scratch/polish-prompt/`.
+
+## License
+
+MIT, see `LICENSE`.
