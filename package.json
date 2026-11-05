@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-chat-polish",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "private": true,
   "description": "Polish the chat draft in place from a magic-wand seat in the composer, with one remembered polish layer picked from the icon's menu.",
   "license": "MIT",

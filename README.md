@@ -26,9 +26,11 @@ versioned and removed independently.
   click is still the polish. The choice is stored as `polishMode` (default
   `auto`) and the next click uses it. `auto` first decides what the draft is —
   an instruction, a question, or prose written for a human — then rewrites it
-  that way: prose, questions and one-line spoken requests get `conservative`, an
-  ordinary task gets `standard`, and a task with two or more concrete
-  requirements, or one whose result must be run or verified, gets `expand`.
+  that way, judging by what the result must satisfy rather than by how short the
+  draft is: prose, questions and requests that want an answer rather than work
+  get `conservative`, an ordinary task gets `standard`, and a task with two or
+  more concrete requirements, or one whose result must be run or verified, gets
+  `expand`.
   `conservative` only restructures: it completes references, fixes grammar, but
   adds no requirements, facts or sentences. `standard` restructures the same way
   and may also pin down the output form — the format the result should take and

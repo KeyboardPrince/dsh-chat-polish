@@ -588,12 +588,18 @@ const POLISH_PASTE_RULE =
  * better than an abstract principle — and because the everyday middle case (an
  * ordinary task) used to fall back to the conservative layer, which is why a
  * short request stayed short.
+ *
+ * A test round found what was left: rule 1's "one-line spoken request" swallowed
+ * short drafts that do ask for work, so "改完跑一下测试确认没问题" — a result that
+ * has to be run — came back with the conservative treatment, and the same
+ * happened to a three-requirement draft. Both rules now key on what the draft
+ * asks for rather than on its length.
  */
 const POLISH_DISPATCH = [
-  'FIRST, decide which layer this draft needs. Then rewrite it as that kind of text, in its own language:',
-  '1. CONSERVATIVE — prose written for a human, a question, or a one-line spoken request: restructure only, add nothing. Never answer a question and never invent a fact the draft is missing.',
+  'FIRST, decide which layer this draft needs, judging by what the result must satisfy and not by how short the draft is: a one-line draft that asks for work is still a task. Then rewrite it as that kind of text, in its own language:',
+  '1. CONSERVATIVE — prose written for a human, a question, or a request that wants an answer rather than work: restructure only, add nothing. Never answer a question and never invent a fact the draft is missing.',
   '2. STANDARD — an ordinary task, meaning an instruction with a concrete ask: restructure, and where it helps state the output form the result should take and where it should be placed. No robustness requirements.',
-  '3. EXPAND — a task carrying two or more concrete requirements, or one whose result must be run or verified: the standard treatment, plus the general quality requirements any competent engineer would ask for.',
+  '3. EXPAND — a task carrying two or more concrete requirements, or one whose result must be run or verified, however short the draft is: the standard treatment, plus the general quality requirements any competent engineer would ask for.',
   'When it is unclear which layer fits, use the CONSERVATIVE layer.',
 ].join('\n')
 

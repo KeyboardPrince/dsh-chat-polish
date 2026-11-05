@@ -472,6 +472,9 @@ describe('polish route', () => {
     assert.match(system, /STANDARD/)
     assert.match(system, /two or more concrete requirements/)
     assert.match(system, /unclear which layer/)
+    assert.match(system, /not by how short the draft is/)
+    assert.match(system, /however short the draft is/)
+    assert.match(system, /wants an answer rather than work/)
     assert.equal(
       /LAYER: (CONSERVATIVE|STANDARD|EXPAND)/.test(system),
       false,
