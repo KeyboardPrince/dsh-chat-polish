@@ -100,9 +100,6 @@ When a DSH update lands, the things that check the contract are:
   `__ModuleLoader__` with real React. A changed slot, projection or locale
   contract shows up here.
 
-Bump the package `version` in the same commit as any adapter change — including
-a change to a route's payload, or to how this plugin reads model metadata.
-
 ## Working tree conventions
 
 - Line endings are pinned to LF by `.gitattributes`. This machine has a
