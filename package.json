@@ -2,7 +2,7 @@
   "name": "@local/dsh-chat-polish",
   "version": "2.0.0",
   "private": true,
-  "description": "Polish the chat draft in place from a magic-wand seat in the composer, with the model picking the layer for each draft.",
+  "description": "Polish the chat draft in place from a sparkle chip in the composer, with the model picking the layer for each draft.",
   "license": "MIT",
   "keywords": [
     "dsh",

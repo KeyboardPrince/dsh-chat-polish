@@ -6,8 +6,8 @@ versioned and removed independently.
 
 ## What it does
 
-- **AI 润色 in the chat composer.** A magic-wand icon in the input bar's tool
-  row (the plugin seat left of the model selector) rewrites what you typed into
+- **AI 润色 in the chat composer.** A sparkle icon in the input bar's tool row
+  (the plugin seat left of the model selector) rewrites what you typed into
   a clear, complete message — completing vague wording and untangling sentences
   without changing your intent or language — and replaces the draft in place.
   The model and 思考档位 are whatever the session's model selector reports (the
@@ -70,10 +70,10 @@ npm test          # Host + Client suites
 npm run test:host # Host only, no dependencies needed
 ```
 
-The Host suite drives the real `index.js` against a stub cordis context, with
-`DSH_HOME` redirected to a fresh temp directory per test. It needs no
-dependencies, and it asserts that activation works on a context with **no**
-`systemPrompt` — the property that makes this plugin independent.
+The Host suite drives the real `index.js` against a stub cordis context. It
+needs no dependencies, it asserts that activation works on a context with **no**
+`systemPrompt` — the property that makes this plugin independent — and it
+redirects nothing: the plugin has no state file to keep away from `~/.dsh`.
 
 The Client suite renders the real `client.js` through a stub
 `window.__ModuleLoader__` and real React, and needs the devDependencies:

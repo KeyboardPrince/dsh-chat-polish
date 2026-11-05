@@ -80,9 +80,11 @@ See `docs/agents/domain.md`.
 ## UI work
 
 Everything visible in the composer follows `docs/dsh-ui-spec.md`: the host's own
-tokens, metrics, controls and copy patterns. The polish icon and its undo arrow
-are field-for-field copies of the host's round chip buttons — change them only
-after re-measuring the host.
+tokens, metrics, controls and copy patterns. The polish chip and its undo arrow
+keep the host's round chip geometry — same 28px seat, hover fill and colour step
+— so change the button by re-measuring the host first. The glyph itself copies
+nothing: it is two concave sparkles, and the concave waist is what stops it
+reading as the plus button two chips to its left at 14px.
 
 ## Keeping up with DSH
 

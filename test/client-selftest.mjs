@@ -3,7 +3,7 @@
  *
  * Loads the REAL client.js through a stub `window.__ModuleLoader__` and the
  * REAL React, then exercises the one surface it registers: the composer seat
- * (the magic-wand button and its undo). The risks worth catching here are
+ * (the sparkle button and its undo). The risks worth catching here are
  * component-lifetime ones that only appear on a re-render — hook order across
  * an empty draft, the undo offer dying on the next edit, an abort reaching the
  * in-flight request — which is exactly what a pure-module test cannot see.

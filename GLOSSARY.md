@@ -6,7 +6,7 @@ draft into a clearer version of itself, and the plugin remembers nothing.
 ## Language
 
 **AI 润色 / Polish**:
-One click on the composer's magic-wand icon that rewrites the chat draft into a
+One click on the composer's sparkle icon that rewrites the chat draft into a
 clear, complete message and replaces the draft in place. The model and 思考档位
 come from the session's model selection, not from a picker of its own.
 _Avoid_: AI 修改（that is the prompt editor's rewrite）、优化输入、改写
@@ -39,7 +39,7 @@ _Avoid_: 回滚、恢复原样
 
 **输入框 / Composer**:
 The chat input at the bottom of the conversation, and its tool row. The
-magic-wand seat and its undo arrow sit in that row, left of the model selector.
+sparkle seat and its undo arrow sit in that row, left of the model selector.
 _Avoid_: 聊天框、编辑框
 
 **草稿 / Draft**:

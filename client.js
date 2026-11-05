@@ -1,7 +1,7 @@
 /**
  * dsh-chat-polish — Client half.
  *
- * One surface, about one click: the composer's magic-wand seat
+ * One surface, about one click: the composer's sparkle seat
  * (`conversation.input.right`), which replaces the draft in place and offers
  * one undo. It is registered whenever the draft has text — there is no Settings
  * page and no switch that can hide it.
