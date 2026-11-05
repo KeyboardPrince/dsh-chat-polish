@@ -1,0 +1,26 @@
+# Dependencies, if anyone ever installs them next to the sources.
+node_modules/
+
+# Logs and OS metadata.
+*.log
+.DS_Store
+Thumbs.db
+
+# Editor and tooling scratch.
+.vscode/
+.idea/
+
+# Temporary commit-message files: git -F needs a file, and these are the names
+# that get used for it, so they must never land in a commit.
+.cm.txt
+.cmsg.txt
+.commit-msg.txt
+.commit-msg.tmp.txt
+.git-commit-msg.txt
+
+# Scratch used while unpacking app.asar to read bundled sources.
+.tmp-asar/
+
+# One-shot handoff note, not a repository asset. It asks to be deleted once
+# read; keep it out of every commit even if someone forgets before `git add`.
+HANDOFF.md

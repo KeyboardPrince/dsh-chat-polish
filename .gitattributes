@@ -1,0 +1,15 @@
+# Keep every text file LF in the repository and on disk.
+#
+# This machine has a system-level core.autocrlf=true, which would check these
+# files out as CRLF and report them modified the moment they are written as LF.
+# The plugin is JavaScript, YAML, JSON and Markdown that ships as-is, and the
+# Host reads cordis.patch.yml and locale/*.json verbatim, so a line ending that
+# depends on who cloned it is a real hazard: pin it instead of inheriting it.
+* text=auto eol=lf
+
+# Binary assets must never be converted.
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff binary
+*.woff2 binary

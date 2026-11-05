@@ -1,0 +1,20 @@
+# `.scratch/` holds two very different things.
+#
+# Tracked: each effort's decision record (`<effort>/` — its map, tickets and the
+# reproduction data behind each fix), which is the durable answer to "why is the
+# code like this". The two efforts here came over with the composer wand when it
+# was split out of `dsh-prompt-editor`.
+#
+# Ignored: one-shot probe scripts, asar dumps and temp copies. Their value died
+# the moment they printed, they name paths on this one machine, and leaving them
+# untracked keeps `git status` readable.
+#
+# ADDING A NEW EFFORT: create its directory and re-allow it below with a matching
+# `!<effort>/` + `!<effort>/**` pair. The `*` rule ignores everything, so a
+# directory that is not listed here is silently untracked.
+*
+!chat-polish/
+!chat-polish/**
+!polish-modes/
+!polish-modes/**
+!.gitignore
