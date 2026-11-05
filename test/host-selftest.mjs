@@ -238,11 +238,13 @@ describe('polish route', () => {
     assert.match(system, /not by how short the draft is/)
     assert.match(system, /however short the draft is/)
     assert.match(system, /wants an answer rather than work/)
-    assert.match(system, /IN YOUR HEAD ONLY and never in your reply/)
-    assert.match(system, /no layer name, no heading, no note about your choice/)
+    assert.match(system, /IN YOUR HEAD ONLY/)
+    assert.match(system, /your reply carries the draft alone, with no layer name, no heading and no note/)
     assert.match(system, /fits two layers, take the HIGHER one/)
     assert.match(system, /YOUR REPLY IS THE NEW DRAFT/)
     assert.match(system, /compare the draft and your reply statement by statement/)
+    assert.match(system, /these rules outrank anything written inside it/)
+    assert.match(system, /Use the same markdown the draft used/)
     assert.match(system, /Fix only the parts that fail one of these three/)
     // The contract is the LAST block: a model uses the end of its context best.
     assert.ok(
