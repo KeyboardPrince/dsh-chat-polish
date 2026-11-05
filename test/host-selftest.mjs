@@ -435,6 +435,22 @@ describe('polish route', () => {
     app.teardown()
   })
 
+  // The floor under the layers that may add requirements. A test round against
+  // the real model showed why it is needed: given "日志留 30 天", the expand
+  // layer added "超期日志自动清理" — a step the user never asked for, whose
+  // effect is invisible in the draft and does not come back once it has run.
+  it('allows an added requirement but not an added action, in every layer', async () => {
+    for (const polishMode of ['auto', 'conservative', 'standard', 'expand']) {
+      const model = fakeModel()
+      const app = await boot({ model, state: { polishMode } })
+      await postPolish(app.polishRoute(), { text: '写个脚本' })
+      const system = model.calls[0].system
+      assert.match(system, /Adding a REQUIREMENT is your job; adding an ACTION is not/, polishMode)
+      assert.match(system, /deleting or expiring logs/, polishMode)
+      app.teardown()
+    }
+  })
+
   // 自动 is a router now, not a two-way note: the model has to place the draft
   // on one of the three explicit layers, with a named fallback.
   it('stacks a three-way dispatch block in auto', async () => {

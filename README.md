@@ -34,9 +34,11 @@ versioned and removed independently.
   and may also pin down the output form — the format the result should take and
   where it should go — but adds no robustness requirements: no edge cases, no
   error handling, no verification. `expand` may add those general quality
-  requirements any competent engineer would ask for. No layer invents specifics
-  such as file names, versions, paths or numbers, and none makes a choice that
-  belongs to the user. Every mode keeps pasted code, logs and quotes
+  requirements any competent engineer would ask for — requirements and
+  acceptance criteria, never a step that acts on data or a running system
+  (expiring logs, clearing rows, overwriting files, changing live settings). No
+  layer invents specifics such as file names, versions, paths or numbers, and
+  none makes a choice that belongs to the user. Every mode keeps pasted code, logs and quotes
   byte-for-byte, strips AI-flavoured phrasing (a word list and the sentence
   shapes that actually read as machine-written, distilled from the MIT-licensed
   Humanizer-zh skill), and checks its own result against a fixed list before

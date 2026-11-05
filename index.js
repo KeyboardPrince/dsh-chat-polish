@@ -639,6 +639,27 @@ const POLISH_LAYER_EXPAND = [
 ].join('\n')
 
 /**
+ * The floor under the layers that may add requirements.
+ *
+ * Stating a requirement and performing an action are different things, and a
+ * test round against the real model made the difference visible: given "日志留
+ * 30 天", the expand layer added "超期日志自动清理". That is a step the user
+ * never asked for, and unlike a wording choice its effect is not visible in the
+ * draft and does not come back once it has run.
+ *
+ * The permission itself stays: adding requirements and acceptance criteria is
+ * what this plugin is for. Only steps that act on data or a running system are
+ * out, and only when the draft never asked for them.
+ *
+ * Stacked in every layer, `auto` included, because `auto` picks its layer at
+ * rewrite time and can land on expand.
+ */
+const POLISH_NO_ACTIONS = [
+  'Adding a REQUIREMENT is your job; adding an ACTION is not. Never add a step the draft never asked for that acts on data or a running system: deleting or expiring logs, clearing or rewriting rows, overwriting files, changing live settings, deploying or restarting anything.',
+  'Requirements and acceptance criteria are still yours to add — they say what the result must satisfy. An action says what will be done to the world, and that choice stays with the user.',
+].join('\n')
+
+/**
  * The de-AI block, stacked in every layer because the draft decides whether it
  * bites: a task draft is mostly unaffected, while a paragraph written for a
  * human loses its template wording. The word list is a signal, not a ban list —
@@ -690,6 +711,7 @@ function polishSystemPrompt(mode, attachments = false) {
   // information, and telling the assistant "ask me" next to a screenshot that
   // answers it would be wrong.
   if (mode !== 'conservative' && attachments !== true) blocks.push(POLISH_MISSING_INFO)
+  blocks.push(POLISH_NO_ACTIONS)
   blocks.push(POLISH_DEAI)
   blocks.push(POLISH_SELF_CHECK)
   return blocks.join('\n\n')
