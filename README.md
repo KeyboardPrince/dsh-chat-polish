@@ -6,11 +6,6 @@
   <strong>中文</strong> | <a href="README.en.md">English</a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/KeyboardPrince/dsh-chat-polish/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/KeyboardPrince/dsh-chat-polish?style=flat-square&color=eab308"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"></a>
-</p>
-
 # dsh-chat-polish
 
 DeepSeek Harness 插件：**在聊天输入框里加一个星形按钮**。点一下，把你打的草稿改写成一条清楚、完整的消息，就地替换回输入框。

@@ -6,11 +6,6 @@
   <a href="README.md">中文</a> | <strong>English</strong>
 </p>
 
-<p align="center">
-  <a href="https://github.com/KeyboardPrince/dsh-chat-polish/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/KeyboardPrince/dsh-chat-polish?style=flat-square&color=eab308"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"></a>
-</p>
-
 # dsh-chat-polish
 
 A DeepSeek Harness plugin: **a sparkle button in the chat composer**. One click rewrites the draft you typed into a clear, complete message and puts it back in the box.
