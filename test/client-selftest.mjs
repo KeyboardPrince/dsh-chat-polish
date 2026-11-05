@@ -380,14 +380,16 @@ describe('plugin registration', { skip }, () => {
 })
 
 describe('composer seat', { skip }, () => {
-  it('draws the sparkle hollow at rest and solid on hover', async () => {
+  it('draws both sparkles solid, and marks hover with the chip colour', async () => {
     const icon = await mountIcon({ draft: '写个脚本' })
-    const glyph = () => icon.polishButton.querySelector('polygon')
-    assert.equal(glyph().getAttribute('fill'), 'none', 'at rest the sparkle is an outline')
+    const glyphs = () => [...icon.polishButton.querySelectorAll('path')]
+    assert.equal(glyphs().length, 2, 'a big sparkle and its companion')
+    for (const glyph of glyphs()) assert.equal(glyph.getAttribute('fill'), 'currentColor')
+    assert.match(icon.polishButton.getAttribute('style'), /label-secondary/, 'quiet at rest')
     await deps.act(async () => {
       icon.polishButton.dispatchEvent(new icon.dom.window.MouseEvent('mouseover', { bubbles: true }))
     })
-    assert.equal(glyph().getAttribute('fill'), 'currentColor', 'hovering fills it in')
+    assert.match(icon.polishButton.getAttribute('style'), /label-primary/, 'hovering deepens it')
     icon.unmountIcon()
   })
 

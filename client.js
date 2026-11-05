@@ -375,17 +375,24 @@ window.__ModuleLoader__.load({
             : h(
                 'svg',
                 { width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': 'true' },
-                // A four-point sparkle, hollow at rest and solid on hover —
-                // the host's own chips mark hover with a fill, and the wand it
-                // replaces could not survive the size: its outline's inner hole
-                // is under 2px here, so at 14px it closed up and the three
-                // sparks ran into the stroke.
-                h('polygon', {
-                  points: '8 1.4 9.98 6.02 14.6 8 9.98 9.98 8 14.6 6.02 9.98 1.4 8 6.02 6.02',
-                  fill: hovered === 'polish' ? 'currentColor' : 'none',
-                  stroke: 'currentColor',
-                  'strokeWidth': 1.4,
-                  'strokeLinejoin': 'round',
+                // Two sparkles: a big one and a companion in the corner, both
+                // solid, the way the wand it replaces had a tip and sparks.
+                //
+                // The arms curve inward. A straight-edged four-point star reads
+                // as a plus at 14px, and the composer already has a plus button
+                // two chips to the left; the concave waist is what keeps this
+                // reading as a sparkle at the size it is actually drawn at.
+                //
+                // Hover is the chip's own colour change, not a second drawing:
+                // an outline of this shape has no room for its arms at 14px and
+                // closes into a ring.
+                h('path', {
+                  d: 'M6 4.2 Q7.62 8.38 11.8 10 Q7.62 11.62 6 15.8 Q4.38 11.62 0.2 10 Q4.38 8.38 6 4.2 Z',
+                  fill: 'currentColor',
+                }),
+                h('path', {
+                  d: 'M13.3 1 Q13.78 2.22 15 2.7 Q13.78 3.18 13.3 4.4 Q12.82 3.18 11.6 2.7 Q12.82 2.22 13.3 1 Z',
+                  fill: 'currentColor',
                 }),
               ),
         ),
