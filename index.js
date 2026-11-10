@@ -285,7 +285,17 @@ async function rewritePrompt(
         // reply IS the new draft. With the instruction last and the draft
         // before it, the last thing read about the task was the instruction and
         // the last thing read at all was the user's own text.
-        content: `My draft:\n${prompt}\n\n${instruction}\n\nOutput the finished draft and nothing else.`,
+        // Content MUST be an array of blocks, not a bare string: the pi-ai
+        // adapter (used by the magpie provider) calls `message.content.some()`
+        // while normalising history and throws on a string, which its stream
+        // wrapper swallows into an empty stream — every magpie polish then
+        // failed as "the model returned no text".
+        content: [
+          {
+            type: 'text',
+            text: `My draft:\n${prompt}\n\n${instruction}\n\nOutput the finished draft and nothing else.`,
+          },
+        ],
       },
     ],
   }

@@ -181,7 +181,7 @@ describe('polish route', () => {
     // The polish instruction rides the user message; the system prompt is the
     // polish rule set, not some other task's.
     assert.match(model.calls[0].system, /polish and expand/i)
-    const user = model.calls[0].messages[0].content
+    const user = model.calls[0].messages[0].content.map((block) => block.text).join('')
     assert.match(user, /这个报错啥意思/)
     // The draft is the first thing the model reads and the output directive is
     // the last: a replacement call is decided by the end of its context.
@@ -190,6 +190,20 @@ describe('polish route', () => {
       'the draft comes before the instruction',
     )
     assert.match(user, /Output the finished draft and nothing else\.$/)
+    app.teardown()
+  })
+
+  it('sends the user message content as text blocks, not a bare string', async () => {
+    const model = fakeModel()
+    const app = await boot({ model })
+    await postPolish(app.polishRoute(), { text: '帮我看看这个' })
+    const content = model.calls[0].messages[0].content
+    assert.ok(Array.isArray(content), 'pi-ai adapters call content.some and need an array of blocks')
+    assert.ok(
+      content.every((block) => block && block.type === 'text' && typeof block.text === 'string'),
+      'every block must be a text block',
+    )
+    assert.match(content.map((block) => block.text).join(''), /帮我看看这个/)
     app.teardown()
   })
 
