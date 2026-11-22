@@ -10,7 +10,7 @@
 
 A DeepSeek Harness plugin: **a sparkle button in the chat composer**. One click rewrites the draft you typed into a clear, complete message and puts it back in the box.
 
-No menu, no settings, nothing stored — the model decides which layer the draft needs inside that same call.
+No menu and no settings by default — the model decides which layer the draft needs inside that same call. There is exactly one optional setting, on the plugin's detail page: the polish model. Leave it alone and nothing changes.
 
 ## What it does
 
@@ -33,6 +33,8 @@ No menu, no settings, nothing stored — the model decides which layer the draft
 - Drafts over 8000 characters are refused with a notice.
 - A failure surfaces as an error notice and leaves the draft untouched.
 - The model and its reasoning effort follow the session's model selector; when the client reports nothing, the profile default is used.
+- The polish model is **one global setting**, exposed only on the plugin's detail page (the DSH settings form does not carry it). It defaults to **Follow the conversation model (default)**, which behaves exactly like the line above; pick a dedicated model and the polish uses only that one, always at 自动. A new pick takes effect once you press **Save**.
+- If the dedicated model has been removed from the profile, a polish fails with an error and leaves the draft untouched instead of quietly falling back; pick another model and save to recover.
 
 ## Install
 

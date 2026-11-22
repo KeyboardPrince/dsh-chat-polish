@@ -25,12 +25,24 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { apply, inject, polishBlocks } from '../index.js'
+import { apply, Config, inject, polishBlocks } from '../index.js'
 
 const MAX_CHARS = 8000
+const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
+
+/** A stable config reference shaped like the cosmokit volatile protocol. */
+function makeVolatile(initial = null) {
+  let current = initial
+  return Object.freeze({
+    get: () => current,
+    [VOLATILE_WRITE]: (value) => {
+      current = value
+    },
+  })
+}
 
 /** A cordis-ish context: only the surfaces `apply()` actually touches. */
-function makeCtx(model) {
+function makeCtx(model, { editor = null, settings = null } = {}) {
   const routes = []
   const disposers = []
   const ctx = {
@@ -49,21 +61,39 @@ function makeCtx(model) {
       },
     },
   }
-  if (model) {
+  if (editor) {
+    ctx.fiber = { entry: editor.entry }
+    ctx.get = (name) => (name === 'configEditor' ? editor.editor : undefined)
+  }
+  if (model || settings) {
     ctx.inject = (_names, callback) => {
-      callback({ llm: model.llm, agentDefaultModel: model.agentDefaultModel })
+      const child = {
+        effect(factory, label) {
+          const disposer = factory()
+          if (typeof disposer === 'function') disposers.push({ label, dispose: disposer })
+          return disposer
+        },
+      }
+      callback({
+        llm: model?.llm,
+        agentDefaultModel: model?.agentDefaultModel,
+        settings,
+      })
     }
   }
   return { ctx, routes, disposers }
 }
 
 /** Boot the plugin against a stub context and return everything a test needs. */
-async function boot({ model } = {}) {
-  const { ctx, routes, disposers } = makeCtx(model)
-  apply(ctx)
+async function boot({ model, config = null, editor = null, settings = null } = {}) {
+  const { ctx, routes, disposers } = makeCtx(model, { editor, settings })
+  // An editor stub carries the config whose volatile ref it commits into; a
+  // bare `config` works when a test needs a pre-set value without an editor.
+  apply(ctx, config ?? editor?.config ?? null)
   return {
     routes,
     disposers,
+    route: (suffix) => routes.find((r) => r.path.endsWith(suffix)),
     polishRoute: () => routes.find((r) => r.path.endsWith('.polish')),
     teardown: () => disposers.forEach((d) => d.dispose()),
   }
@@ -89,6 +119,34 @@ function postPolish(route, payload, signal) {
   )
 }
 
+/** POST a JSON body to one of the picker routes. */
+function postRoute(route, path, payload) {
+  return call(
+    route,
+    new Request(`http://host${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
+}
+
+/** A config editor stub: applies `edit` to the raw config and the live ref. */
+function makeEditor() {
+  const entry = { id: 'dsh-chat-polish' }
+  const edits = []
+  let raw = {}
+  const ref = makeVolatile(null)
+  const editor = {
+    async edit(_entry, change) {
+      raw = change({ ...raw })
+      ref[VOLATILE_WRITE](raw.polishModel ?? null)
+      edits.push({ ...raw })
+    },
+  }
+  return { entry, edits, editor, ref, config: { polishModel: ref } }
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /**
@@ -106,8 +164,20 @@ function fakeModel({
     reasoning: { efforts: [{ id: 'on' }, { id: 'off' }], defaultEffort: 'on' },
   },
   infoThrows = false,
+  catalogThrowsProvider = null,
 } = {}) {
   const calls = []
+  const providers = [
+    { id: 'p', name: 'Provider P' },
+    { id: 'q', name: 'Provider Q' },
+  ]
+  const models = {
+    p: [
+      { provider: 'p', id: 'm', name: 'Model M' },
+      { provider: 'p', id: 'm2', name: 'Model M2' },
+    ],
+    q: [{ provider: 'q', id: 'zoom', name: 'Model Zoom' }],
+  }
   return {
     calls,
     llm: {
@@ -137,6 +207,13 @@ function fakeModel({
         if (infoThrows) throw new Error('metadata is unavailable')
         return modelInfo
       },
+      listProviders() {
+        return providers.map((entry) => ({ ...entry }))
+      },
+      async listModels(provider) {
+        if (provider === catalogThrowsProvider) throw new Error('the catalog is broken')
+        return (models[provider] ?? []).map((entry) => ({ ...entry }))
+      },
     },
     agentDefaultModel: { currentSelection: () => selection },
   }
@@ -149,7 +226,9 @@ describe('declaration', () => {
 
   it('activates on a context with no systemPrompt at all', async () => {
     const app = await boot()
-    assert.equal(app.routes.length, 1)
+    // Polish, catalog and config: the picker's two routes carry no system
+    // prompt either. Nothing here reaches prompt assembly.
+    assert.equal(app.routes.length, 3)
     app.teardown()
   })
 })
@@ -493,6 +572,162 @@ describe('polish route', () => {
     assert.equal(status, 200)
     assert.equal(body.ok, true)
     app.teardown()
+  })
+})
+
+describe('polish model picker', () => {
+  it('serves the full catalog and skips a provider whose enumeration fails', async () => {
+    const model = fakeModel({ catalogThrowsProvider: 'q' })
+    const app = await boot({ model })
+    const { status, body } = await postRoute(
+      app.route('.catalog'),
+      '/api/dsh-chat-polish.catalog',
+      {},
+    )
+    assert.equal(status, 200)
+    assert.equal(body.ok, true)
+    assert.deepEqual(body.groups, [
+      {
+        id: 'p',
+        name: 'Provider P',
+        models: [
+          { id: 'm', name: 'Model M' },
+          { id: 'm2', name: 'Model M2' },
+        ],
+      },
+    ])
+    assert.equal(body.saved, null)
+    app.teardown()
+  })
+
+  it('saves a listed model and reads it back; blank or unknown values are rejected', async () => {
+    const model = fakeModel()
+    const store = makeEditor()
+    const app = await boot({ model, editor: store })
+    const configRoute = app.route('.config')
+
+    const blank = await postRoute(configRoute, '/api/dsh-chat-polish.config', {
+      polishModel: { provider: '  ', model: 'm' },
+    })
+    assert.equal(blank.status, 400)
+    const unknown = await postRoute(configRoute, '/api/dsh-chat-polish.config', {
+      polishModel: { provider: 'q', model: 'gone' },
+    })
+    assert.equal(unknown.status, 400)
+    assert.equal(model.calls.length, 0, 'a rejected save reaches no model')
+    assert.deepEqual(store.edits, [], 'a rejected save writes nothing')
+
+    const save = await postRoute(configRoute, '/api/dsh-chat-polish.config', {
+      polishModel: { provider: 'q', model: 'zoom' },
+    })
+    assert.equal(save.status, 200)
+    assert.deepEqual(save.body, { ok: true, saved: { provider: 'q', model: 'zoom' } })
+
+    // Write-then-read: the catalog reports the same persisted value.
+    const catalog = await postRoute(app.route('.catalog'), '/api/dsh-chat-polish.catalog', {})
+    assert.deepEqual(catalog.body.saved, { provider: 'q', model: 'zoom' })
+
+    const reset = await postRoute(configRoute, '/api/dsh-chat-polish.config', { polishModel: null })
+    assert.equal(reset.status, 200)
+    assert.deepEqual(reset.body, { ok: true, saved: null })
+    app.teardown()
+  })
+
+  it('polishes with the pinned model at 自动, ignoring the session selection', async () => {
+    const model = fakeModel()
+    const store = makeEditor()
+    store.ref[VOLATILE_WRITE]({ provider: 'q', model: 'zoom' })
+    const app = await boot({ model, config: store.config })
+    const { status, body } = await postPolish(app.polishRoute(), {
+      text: '帮我看看这个',
+      selection: { provider: 'p', model: 'm', effort: 'on' },
+    })
+    assert.equal(status, 200)
+    assert.equal(body.ok, true)
+    assert.equal(model.calls.length, 1)
+    assert.equal(model.calls[0].provider, 'q')
+    assert.equal(model.calls[0].model, 'zoom')
+    // No effort id at all: the channel's own default, not the session's `on`
+    // and not the automatic off-switch hint either.
+    assert.ok(
+      model.calls[0].reasoningEffort === undefined || model.calls[0].reasoningEffort === null,
+      'a pinned polish model runs at 自动',
+    )
+    app.teardown()
+  })
+
+  it('answers model-unavailable for a pinned model no longer listed, without calling llm', async () => {
+    const model = fakeModel()
+    const store = makeEditor()
+    store.ref[VOLATILE_WRITE]({ provider: 'gone', model: 'nope' })
+    const app = await boot({ model, config: store.config })
+    const { status, body } = await postPolish(app.polishRoute(), { text: '帮我看看这个' })
+    assert.equal(status, 503)
+    assert.equal(body.code, 'model-unavailable')
+    assert.equal(model.calls.length, 0, 'an unavailable pinned model must reach no model')
+    app.teardown()
+  })
+
+  it('keeps the unpinned polish path exactly as it was', async () => {
+    const model = fakeModel({
+      // The session's explicit effort survives even when the model does not
+      // offer it: the drop-to-自动 logic runs in polishDraft itself.
+      modelInfo: { reasoning: { efforts: [{ id: 'light' }], defaultEffort: 'light' } },
+    })
+    const app = await boot({ model })
+    const { status } = await postPolish(app.polishRoute(), {
+      text: '帮我看看这个',
+      selection: { provider: 'p', model: 'm', effort: 'off' },
+    })
+    assert.equal(status, 200)
+    // The session's pick wins; the unsupported effort is dropped, and no
+    // reasoningEffort is sent at all.
+    assert.equal(model.calls[0].provider, 'p')
+    assert.equal(model.calls[0].model, 'm')
+    assert.equal(model.calls[0].reasoningEffort, undefined)
+
+    // No selection: the profile default, and the automatic off hint.
+    const fallbackModel = fakeModel()
+    const fallback = await boot({ model: fallbackModel })
+    await postPolish(fallback.polishRoute(), { text: '帮我看看这个' })
+    assert.equal(fallbackModel.calls[0].provider, 'p')
+    assert.equal(fallbackModel.calls[0].model, 'm')
+    assert.equal(fallbackModel.calls[0].reasoningEffort, 'off')
+    fallback.teardown()
+    app.teardown()
+  })
+
+  it('declares polishModel volatile in the Config schema', () => {
+    assert.equal(Config['~standard'].vendor, 'schemastery')
+    const field = Config.dict.polishModel
+    assert.equal(field.meta.volatile, true)
+    assert.equal(field.meta.default, null)
+    const validated = Config['~standard'].validate({})
+    assert.equal(validated.issues, undefined)
+    assert.equal(typeof validated.value.polishModel.get, 'function')
+    const bad = Config['~standard'].validate({ polishModel: { provider: '' } })
+    assert.ok(bad.issues.length > 0)
+  })
+
+  it('turns off the generated settings form when Settings is present', async () => {
+    const configured = []
+    const policies = []
+    const settings = {
+      configure(presentation, owner) {
+        configured.push(owner)
+        const policy = { ...presentation }
+        policies.push(policy)
+        return () => {
+          const index = policies.indexOf(policy)
+          if (index >= 0) policies.splice(index, 1)
+        }
+      },
+    }
+    const app = await boot({ model: fakeModel(), settings })
+    assert.deepEqual(policies, [{ auto: false }])
+    assert.equal(configured.length, 1)
+    app.teardown()
+    assert.equal(policies.length, 0, 'the policy dies with the plugin')
   })
 })
 

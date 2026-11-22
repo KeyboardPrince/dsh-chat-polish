@@ -1,6 +1,14 @@
 {
   "meta": {
     "title": "Chat Polish",
-    "description": "Adds a sparkle seat to the chat input that polishes the draft in place; the model picks the layer, and nothing is stored."
-  }
+    "description": "Adds a sparkle seat to the chat input that polishes the draft in place; the model picks the layer. No settings by default — one optional one on the detail page: the polish model."
+  },
+  "polishErrModelUnavailable": "The polish model is unavailable. Pick another on the plugin details page.",
+  "polishModelLabel": "Polish model",
+  "polishModelFollow": "Follow the conversation model (default)",
+  "polishModelSave": "Save",
+  "polishModelSaved": "Saved",
+  "polishModelInvalid": "No longer available — choose again",
+  "polishModelReload": "Reload list",
+  "polishModelErrSave": "Save failed. Try again."
 }

@@ -2,8 +2,9 @@
  * dsh-chat-polish — Client half behaviour test.
  *
  * Loads the REAL client.js through a stub `window.__ModuleLoader__` and the
- * REAL React, then exercises the one surface it registers: the composer seat
- * (the sparkle button and its undo). The risks worth catching here are
+ * REAL React, then exercises the two surfaces it registers: the composer seat
+ * (the sparkle button and its undo) and the detail-page model picker. The
+ * risks worth catching here are
  * component-lifetime ones that only appear on a re-render — hook order across
  * an empty draft, the undo offer dying on the next edit, an abort reaching the
  * in-flight request — which is exactly what a pure-module test cannot see.
@@ -60,6 +61,8 @@ const skip = deps === null
 const { act } = deps ?? {}
 
 const POLISH_ROUTE = 'api/dsh-chat-polish.polish'
+const CATALOG_ROUTE = 'api/dsh-chat-polish.catalog'
+const CONFIG_ROUTE = 'api/dsh-chat-polish.config'
 
 function jsonResponse(body, status = 200) {
   return {
@@ -368,14 +371,90 @@ async function mountIcon({
   return icon
 }
 
+/**
+ * Mount the detail-page model picker from its own registration.
+ *
+ * The `plugins.bundle.config` component is rendered with the owner props the
+ * Plugins page passes (`{ view: 'page' }`, and no host-owned form — the control
+ * saves through its own route) plus the locale thunk `t`. It drives the catalog
+ * read and the config write through `fetch`, so `catalogImpl` and `configImpl`
+ * route those two document-relative routes while `loadClient` records every
+ * request the stubbed fetch saw.
+ */
+async function mountConfig({ catalogImpl, configImpl } = {}) {
+  const base = await loadClient({
+    fetchImpl: (url, options) => {
+      const target = String(url)
+      if (target.endsWith(CATALOG_ROUTE)) {
+        return catalogImpl
+          ? catalogImpl(url, options)
+          : Promise.resolve(jsonResponse({ ok: true, groups: [], saved: null }))
+      }
+      if (target.endsWith(CONFIG_ROUTE)) {
+        return configImpl
+          ? configImpl(url, options)
+          : Promise.resolve(jsonResponse({ ok: true, saved: null }))
+      }
+      return Promise.resolve(jsonResponse({ ok: true }))
+    },
+  })
+  const entry = base.registeredSections.find((e) => e.spec.name === 'plugins.bundle.config')
+  assert.ok(entry, 'the plugin must register the bundle config')
+  const Config = entry.Component
+
+  const container = base.dom.window.document.createElement('div')
+  base.dom.window.document.body.appendChild(container)
+  const root = deps.createRoot(container)
+  const render = () =>
+    deps.act(() => {
+      root.render(deps.React.createElement(Config, { view: 'page', t: base.t }))
+    })
+  render()
+  await base.flush()
+
+  const click = (element) =>
+    deps.act(async () => {
+      element.dispatchEvent(new base.dom.window.MouseEvent('click', { bubbles: true }))
+    })
+
+  return {
+    ...base,
+    container,
+    render,
+    click,
+    get trigger() {
+      return container.querySelector('[data-model-trigger]')
+    },
+    get saveButton() {
+      return container.querySelector('[data-model-save]')
+    },
+    get errorLine() {
+      return container.querySelector('[data-model-error]')
+    },
+    get menu() {
+      return container.querySelector('[data-model-menu]')
+    },
+    rows: () => [...container.querySelectorAll('[data-model-row]')],
+    rowByText: (text) =>
+      [...container.querySelectorAll('[data-model-row]')].find((row) => row.textContent.includes(text)),
+    unmountConfig: () => deps.act(() => root.unmount()),
+  }
+}
+
 describe('plugin registration', { skip }, () => {
-  it('registers only the composer seat, never a settings page', async () => {
+  it('registers the composer seat and the bundle config, never a settings page', async () => {
     const base = await loadClient()
+    const names = base.registeredSections.map((entry) => entry.spec.name)
     assert.deepEqual(
-      base.registeredSections.map((entry) => entry.spec.name),
-      ['conversation.input.right'],
-      "the composer seat is the plugin's only surface",
+      [...names].sort(),
+      ['conversation.input.right', 'plugins.bundle.config'],
+      "the plugin's surfaces are the composer seat and the detail-page picker",
     )
+    assert.equal(names.includes('settings.section'), false, 'the plugin must not register a settings page')
+    // The bundle config is keyed by the package name so it lands on this
+    // bundle's own detail page (the owner dispatches `entryKey` = pkg.name).
+    const configSpec = base.registeredSections.find((e) => e.spec.name === 'plugins.bundle.config').spec
+    assert.equal(configSpec.key, 'dsh-chat-polish')
   })
 })
 
@@ -572,6 +651,7 @@ describe('composer seat', { skip }, () => {
       ['unavailable', '模型服务暂时不可用。稍后再试。'],
       ['timeout', '模型想太久超时了。稍后再试。'],
       ['bad-request', '这次润色请求被拒绝了。再试一次。'],
+      ['model-unavailable', '润色模型不可用，请在插件详情页重新选择。'],
     ]) {
       const icon = await mountIcon({
         draft: '帮我看看',
@@ -619,5 +699,101 @@ describe('composer seat', { skip }, () => {
     assert.equal(icon.polishButton.getAttribute('aria-busy'), 'false')
     assert.ok(icon.polishButton.querySelector('svg'), 'a glyph is back once the call ended')
     icon.unmountIcon()
+  })
+})
+
+describe('bundle model picker', { skip }, () => {
+  it('renders "follow the conversation model" by default', async () => {
+    const cfg = await mountConfig({
+      catalogImpl: () =>
+        Promise.resolve(
+          jsonResponse({
+            ok: true,
+            groups: [{ id: 'prov-a', name: 'Provider A', models: [{ id: 'model-1', name: 'Model One' }] }],
+            saved: null,
+          }),
+        ),
+    })
+    assert.match(cfg.trigger.textContent, /跟随对话模型（默认）/)
+    cfg.unmountConfig()
+  })
+
+  it('posts the picked model on save and shows a brief "saved"', async () => {
+    const bodies = []
+    const cfg = await mountConfig({
+      catalogImpl: () =>
+        Promise.resolve(
+          jsonResponse({
+            ok: true,
+            groups: [{ id: 'prov-a', name: 'Provider A', models: [{ id: 'model-1', name: 'Model One' }] }],
+            saved: null,
+          }),
+        ),
+      configImpl: (url, options) => {
+        bodies.push(JSON.parse(options.body))
+        return Promise.resolve(jsonResponse({ ok: true, saved: JSON.parse(options.body).polishModel }))
+      },
+    })
+    await cfg.click(cfg.trigger)
+    const row = cfg.rowByText('Provider A / Model One')
+    assert.ok(row, 'the model row is listed under its provider group')
+    await cfg.click(row)
+    await cfg.click(cfg.saveButton)
+    await cfg.flush()
+    assert.deepEqual(bodies, [{ polishModel: { provider: 'prov-a', model: 'model-1' } }])
+    assert.equal(cfg.saveButton.textContent, '已保存')
+    cfg.unmountConfig()
+  })
+
+  it('shows a red line under the control when saving fails', async () => {
+    const cfg = await mountConfig({
+      catalogImpl: () => Promise.resolve(jsonResponse({ ok: true, groups: [], saved: null })),
+      configImpl: () => Promise.resolve(jsonResponse({ ok: false, code: 'bad-request', message: 'rejected' }, 400)),
+    })
+    await cfg.click(cfg.saveButton)
+    await cfg.flush()
+    assert.ok(cfg.errorLine, 'the failure renders a red line under the control')
+    assert.equal(cfg.errorLine.getAttribute('role'), 'alert')
+    assert.match(cfg.errorLine.textContent, /保存失败/)
+    cfg.unmountConfig()
+  })
+
+  it('marks a saved model that left the list as no longer available', async () => {
+    const cfg = await mountConfig({
+      catalogImpl: () =>
+        Promise.resolve(
+          jsonResponse({
+            ok: true,
+            groups: [{ id: 'prov-a', name: 'Provider A', models: [{ id: 'model-1', name: 'Model One' }] }],
+            saved: { provider: 'prov-gone', model: 'model-gone' },
+          }),
+        ),
+    })
+    await cfg.flush()
+    assert.match(cfg.trigger.textContent, /已失效/)
+    // The dead value is the current choice only — it is not re-offered to pick.
+    await cfg.click(cfg.trigger)
+    assert.ok(cfg.rows().every((row) => !row.textContent.includes('已失效')), 'the dead model is not in the menu')
+    cfg.unmountConfig()
+  })
+
+  it('keeps the control usable when the catalog fails, with a reload row that refetches', async () => {
+    let catalogCalls = 0
+    const cfg = await mountConfig({
+      catalogImpl: () => {
+        catalogCalls += 1
+        return Promise.resolve(jsonResponse({ ok: false, code: 'unavailable' }, 503))
+      },
+    })
+    await cfg.flush()
+    assert.match(cfg.trigger.textContent, /跟随对话模型/)
+    await cfg.click(cfg.trigger)
+    const reload = cfg.rowByText('重新加载列表')
+    assert.ok(reload, 'the reload row is offered in place of the list')
+    const before = catalogCalls
+    await cfg.click(reload)
+    await cfg.flush()
+    assert.ok(catalogCalls > before, 'clicking reload refetches the catalog')
+    cfg.unmountConfig()
   })
 })

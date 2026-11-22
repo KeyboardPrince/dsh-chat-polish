@@ -14,7 +14,11 @@ used to carry both this feature and the global-prompt editor.
 - `client.js` — Client half: the composer seat in `conversation.input.right`, and
   the locale dictionaries, loaded through `window.__ModuleLoader__` against the
   browser module table.
-- The plugin keeps no state: no settings file and no route that reads one.
+- The plugin keeps one optional global setting: `polishModel`, a Config schema
+  field marked `volatile`, which lands in the profile's `cordis.patch.yml` and
+  is read and saved through the Host half's own fetch routes. At its `null`
+  default the plugin holds no state at all. The setting is exposed only on the
+  plugin's detail page, never in the DSH settings form.
 
 Read `README.md` for behaviour, `docs/agents/domain.md` for where the domain docs
 and decision records live, and `docs/dsh-ui-spec.md` before touching anything
@@ -39,7 +43,7 @@ before "fixing" any of them:
   an import makes the plugin fail to load.
 - **The Host half registers no system-prompt section and injects no
   `systemPrompt`.** That absence is what makes the package independent: the Host
-  test activates it on a stub context that has only `connection`.
+  test activates it on a minimal stub context.
 - **The result cap and the draft cap are the same number.** `MAX_POLISH_CHARS`
   bounds what the button sends and what the route will hand back, so a polish
   that legitimately expanded is not rejected by a smaller limit hiding behind it.
@@ -47,6 +51,10 @@ before "fixing" any of them:
   the level the Client reported only after confirming the picked model reports
   it, and falls back to 自动 instead of failing; a level the model does not offer
   would otherwise fail opaquely inside the adapter.
+- **A dedicated polish model always runs at 自动.** When `polishModel` names a
+  model, the level the Client reported is not asked for; the route resolves 自动
+  for that model instead, so a model switch cannot carry a stale effort id into
+  the call.
 - **The polish system prompt is the contract.** Every rule the result must obey
   lives in the stacked blocks, and `polishChatWrapper` is the code-level net
   under them for the chat-reply failure mode. Adding a rule means adding it to a

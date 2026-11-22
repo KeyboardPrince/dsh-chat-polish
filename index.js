@@ -2,8 +2,9 @@
  * dsh-chat-polish — Host half.
  *
  * Serves the composer's AI-polish seat: one POST route turns the chat draft
- * into a polished draft. It stores nothing: the layer the rewrite needs is
- * chosen by the model inside that one call.
+ * into a polished draft. It stores one optional setting — `polishModel` — and
+ * nothing else: the layer the rewrite needs is chosen by the model inside
+ * that one call.
  *
  * Structural facts that shape this file:
  *
@@ -13,11 +14,15 @@
  *
  * 2. The model is whatever the Session reports with the request, because a Host
  *    fetch route sees no Session identity. When the Client sends nothing, the
- *    profile default is used — the same fallback the composer itself has.
+ *    profile default is used — the same fallback the composer itself has. A
+ *    saved `polishModel` overrides all of that: the request's selection is
+ *    ignored and the pinned route runs at 自动.
  *
- * 3. It keeps no state. There is no settings file, no route that reads one and
- *    no watcher: a click is the only input, and the layer a rewrite needs is
- *    chosen inside that same call.
+ * 3. It keeps one optional global setting — `polishModel`, a volatile Config
+ *    field landing in the profile's `cordis.patch.yml`, exposed only on the
+ *    bundle-detail page and never in the settings form. At its `null` default
+ *    the plugin holds no state at all: a click is the only input, and the
+ *    layer a rewrite needs is chosen inside that same call.
  *
  * This package deliberately imports no `@deepseek-ai/*` dependency. A bundle
  * installed into a profile resolves its dependencies from the PROFILE, not from
@@ -29,6 +34,100 @@
 
 /** Services this plugin hard-depends on. */
 export const inject = ['connection']
+
+// --- Config ----------------------------------------------------------------
+//
+// One optional global setting: which model the polish button uses. `null`
+// (the default) means "follow the conversation model"; a `{provider, model}`
+// pair pins it. The field is volatile: editing it must not remount the plugin,
+// only swap the value the running instance reads.
+//
+// The schema is hand-shaped against the same wire Cordis validates through,
+// including the vendor tag the Loader's volatile-aware raw-config diff keys
+// off (`@deepseek-ai/schemastery` exposes `~standard.vendor =
+// 'schemastery'`). Importing that package here would break the deliberate
+// no-`@deepseek-ai/*` rule: a linked bundle resolves bare specifiers from its
+// own checkout, where this dependency does not exist. The reference object
+// follows the cosmokit volatile protocol (`Symbol.for('cosmokit.volatile.write')`),
+// so the Loader commits edits into the same live reference instead of a copy.
+
+const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
+
+function volatileSnapshot(value, ancestors = new Set()) {
+  if (typeof value === 'function') throw new TypeError('volatile config cannot contain functions')
+  if (value === null || typeof value !== 'object') return value
+  if (ancestors.has(value)) throw new TypeError('volatile config cannot contain cycles')
+  ancestors.add(value)
+  try {
+    if (Array.isArray(value)) return Object.freeze(value.map((item) => volatileSnapshot(item, ancestors)))
+    const proto = Object.getPrototypeOf(value)
+    if (proto !== Object.prototype && proto !== null) {
+      throw new TypeError('volatile config objects must be plain objects or arrays')
+    }
+    return Object.freeze(Object.fromEntries(Object.entries(value).map(([key, item]) => [key, volatileSnapshot(item, ancestors)])))
+  } finally {
+    ancestors.delete(value)
+  }
+}
+
+/** The one live `polishModel` reference; the Loader writes updates into it. */
+const polishModelRef = Object.freeze({
+  get: () => polishModelCurrent,
+  [VOLATILE_WRITE]: (value) => {
+    polishModelCurrent = volatileSnapshot(value)
+  },
+})
+
+let polishModelCurrent = volatileSnapshot(undefined)
+
+function validatePolishModel(value) {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('"polishModel" must be null or an object')
+  }
+  const { provider, model } = value
+  if (
+    typeof provider !== 'string' || provider.trim() === '' ||
+    typeof model !== 'string' || model.trim() === ''
+  ) {
+    throw new TypeError('"polishModel" needs non-empty "provider" and "model" strings')
+  }
+  return { provider: provider.trim(), model: model.trim() }
+}
+
+/**
+ * The plugin's Config schema. One field, `polishModel`, `null` by default and
+ * marked volatile at a fixed object path, exactly the shape the Loader's
+ * in-place volatile commit and the raw-config diff read.
+ */
+export const Config = {
+  type: 'object',
+  dict: {
+    polishModel: {
+      type: 'any',
+      meta: { volatile: true, default: null },
+    },
+  },
+  meta: {},
+  '~standard': {
+    version: 1,
+    vendor: 'schemastery',
+    validate(value) {
+      try {
+        if (value !== undefined && value !== null && (typeof value !== 'object' || Array.isArray(value))) {
+          throw new TypeError('plugin config must be an object')
+        }
+        const picked = value?.polishModel === undefined ? null : value.polishModel
+        // The normalized value rides the ONE stable reference, so the Loader's
+        // volatile commit finds it and updates it in place.
+        validatePolishModel(picked)
+        return { value: { polishModel: polishModelRef } }
+      } catch (error) {
+        return { issues: [{ message: error.message }] }
+      }
+    },
+  },
+}
 
 /** The POST the composer's polish icon calls: draft in, polished draft out. */
 const POLISH_ROUTE = '/api/dsh-chat-polish.polish'
@@ -84,7 +183,7 @@ function failureOf(error) {
       ? 400
       : code === 'model-output'
         ? 502
-        : code === 'unavailable'
+        : code === 'unavailable' || code === 'model-unavailable'
           ? 503
           : code === 'timeout'
             ? 504
@@ -177,6 +276,62 @@ async function modelEfforts(llmCtx, provider, model) {
 const NO_THINKING_EFFORTS = new Set(['off', 'none', 'disabled'])
 const POLISH_MAX_TOKENS_CAP = 32768
 
+/** Normalize a saved `polishModel` into exactly `null | {provider, model}`. */
+function normalizeSavedModel(value) {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'object' || Array.isArray(value)) return null
+  const { provider, model } = value
+  if (typeof provider !== 'string' || typeof model !== 'string') return null
+  return { provider, model }
+}
+
+/**
+ * Whether the exact route is currently registered, by walking the same full
+ * catalog the picker serves. An unlisted route must fail LOUDLY here — the
+ * route answers `model-unavailable` rather than silently falling back to
+ * another model.
+ */
+async function isModelListed(llmCtx, provider, model) {
+  const providers = llmCtx.llm.listProviders() ?? []
+  if (!providers.some((entry) => entry?.id === provider)) return false
+  try {
+    const models = await llmCtx.llm.listModels(provider)
+    return models.some((entry) => entry?.id === model)
+  } catch {
+    // A broken catalog is not a permission to call the model anyway: treat the
+    // route as unlisted so the polish fails as model-unavailable, loudly.
+    return false
+  }
+}
+
+/**
+ * The full model catalog the picker renders, plus the saved setting. A provider
+ * whose enumeration fails is SKIPPED, not fatal: one broken adapter must not
+ * take the whole picker down.
+ */
+async function modelCatalog(llmCtx) {
+  const groups = []
+  for (const provider of llmCtx.llm.listProviders() ?? []) {
+    if (typeof provider?.id !== 'string') continue
+    try {
+      const models = await llmCtx.llm.listModels(provider.id)
+      groups.push({
+        id: provider.id,
+        name: typeof provider.name === 'string' ? provider.name : provider.id,
+        models: models
+          .filter((entry) => typeof entry?.id === 'string')
+          .map((entry) => ({
+            id: entry.id,
+            name: typeof entry.name === 'string' ? entry.name : entry.id,
+          })),
+      })
+    } catch {
+      // Enumeration failure for one provider only: skip that group.
+    }
+  }
+  return groups
+}
+
 /**
  * Call hints read from the model's own metadata, or empty values when the
  * metadata cannot be read — failing to read it must not block a polish.
@@ -258,7 +413,7 @@ async function runCall(llmCtx, options, signal = null) {
  */
 async function rewritePrompt(
   llmCtx,
-  { prompt, instruction, system, maxChars, override = null, effort = null, signal = null },
+  { prompt, instruction, system, maxChars, override = null, effort = null, forceAuto = false, signal = null },
 ) {
   const selection = override ?? llmCtx.agentDefaultModel.currentSelection()
   const provider = selection?.provider
@@ -269,8 +424,15 @@ async function rewritePrompt(
 
   // An explicit 思考档位 replaces the automatic hint entirely; 自动 (null)
   // keeps the behaviour of asking for "off" when the model offers that switch.
+  // `forceAuto` is stricter: it sends NO effort at all (the channel default),
+  // which is what a pinned polish model does — the session's effort id must
+  // never leak into a model it was not chosen for.
   const hints = await modelCallHints(llmCtx, provider, model)
-  const effectiveEffort = effort !== null ? effort : hints.effort
+  const effectiveEffort = forceAuto
+    ? undefined
+    : effort !== null
+      ? effort
+      : hints.effort
   const { maxTokens } = hints
   const base = {
     provider,
@@ -322,7 +484,7 @@ async function rewritePrompt(
     // the retry keeps it; only an automatic "off" hint is dropped, because the
     // first call's emptiness is evidence that the channel answers the other
     // shape (channel-default thinking plus an explicit output cap).
-    const retryEffort = effort !== null ? effort : undefined
+    const retryEffort = forceAuto ? undefined : effort !== null ? effort : undefined
     result = await runCall(
       llmCtx,
       {
@@ -653,11 +815,26 @@ function polishChatWrapper(original, polished) {
  * instruction and its own output cap.
  *
  * @param {{ llm: any, agentDefaultModel: any }} llmCtx
- * @param {{ text: string, selection: { provider: string, model: string, effort: string | null } | null, attachments: boolean }} input
+ * @param {{ text: string, selection: { provider: string, model: string, effort: string | null } | null, attachments: boolean, polishModel: { provider: string, model: string } | null }} input
  * @returns {Promise<string>} the polished draft
  */
-async function polishDraft(llmCtx, { text, selection, attachments }, signal = null) {
-  const picked = selection ?? llmCtx.agentDefaultModel.currentSelection()
+async function polishDraft(llmCtx, { text, selection, attachments, polishModel = null }, signal = null) {
+  // A pinned polish model outranks EVERYTHING the request says: the session's
+  // model and effort id are ignored, and the pinned model always runs at 自动
+  // (no effort id at all). A route no longer registered fails loudly — never a
+  // silent fallback to some other model.
+  let picked = selection ?? llmCtx.agentDefaultModel.currentSelection()
+  let forceAuto = false
+  if (polishModel !== null) {
+    if (!(await isModelListed(llmCtx, polishModel.provider, polishModel.model))) {
+      throw failed(
+        `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
+        'model-unavailable',
+      )
+    }
+    picked = polishModel
+    forceAuto = true
+  }
   const provider = picked?.provider
   const model = picked?.model
   if (typeof provider !== 'string' || typeof model !== 'string') {
@@ -679,6 +856,7 @@ async function polishDraft(llmCtx, { text, selection, attachments }, signal = nu
     instruction: 'Polish this draft so it reads as one clear, complete message; keep my intent and language.',
     override: { provider, model },
     effort,
+    forceAuto,
     signal,
     system: polishSystemPrompt(attachments === true),
     maxChars: MAX_RESULT_CHARS,
@@ -696,8 +874,9 @@ async function polishDraft(llmCtx, { text, selection, attachments }, signal = nu
 
 /**
  * @param {import('cordis').Context} ctx
+ * @param {{ polishModel?: { get(): unknown } }} [config]
  */
-export function apply(ctx) {
+export function apply(ctx, config) {
   /**
    * The injected optional services (`llm`, `agentDefaultModel`) once they
    * exist, or `null` in a profile with no model configured. The polish route
@@ -710,6 +889,14 @@ export function apply(ctx) {
    */
   let modelServices = null
 
+  /**
+   * The Config values this activation received. `polishModel` is volatile, so
+   * its value is a stable reference: reading it at REQUEST time follows edits
+   * committed in place, with no remount and no listener.
+   */
+  const runtimeConfig = config ?? null
+  const savedPolishModel = () => normalizeSavedModel(runtimeConfig?.polishModel?.get?.())
+
   // Pick up the optional model services once they are available. Guarded by a
   // typeof check rather than called unconditionally: `ctx.inject` is a cordis
   // context method, and a context that only carries the services this plugin
@@ -717,6 +904,16 @@ export function apply(ctx) {
   if (typeof ctx.inject === 'function') {
     ctx.inject(['llm', 'agentDefaultModel'], (llmCtx) => {
       modelServices = llmCtx
+    })
+    // The picker page on the plugin's detail sheet is the only editor for
+    // `polishModel`; the generated settings form would duplicate it. Tell the
+    // optional Settings service so, and register the policy as an effect of the
+    // child so it dies with it. A profile without Settings runs unchanged.
+    ctx.inject(['settings'], (child) => {
+      const settings = child?.settings
+      if (typeof settings?.configure !== 'function') return
+      const effect = typeof child.effect === 'function' ? child.effect : ctx.effect
+      effect(() => settings.configure({ auto: false }, ctx.fiber), 'settings presentation policy')
     })
   }
 
@@ -750,10 +947,70 @@ export function apply(ctx) {
             text,
             selection,
             attachments,
+            polishModel: savedPolishModel(),
           },
           request?.signal ?? null,
         )
         return json({ ok: true, text: polished })
+      }),
+  })
+
+  // The model picker's catalog: every registered provider's models, plus the
+  // currently saved setting. One failing provider is skipped, not fatal.
+  ctx.connection.fetch.register({
+    path: '/api/dsh-chat-polish.catalog',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: () =>
+      respond(async () => {
+        if (!modelServices) throw failed('model services are not available', 'unavailable')
+        const groups = await modelCatalog(modelServices)
+        return json({ ok: true, groups, saved: savedPolishModel() })
+      }),
+  })
+
+  /**
+   * Save the picker's choice. Validation is here, at the Host: `null` resets to
+   * "follow the conversation model"; anything else must be a non-empty pair
+   * that is still listed. The write goes through the config editor — the
+   * official path into the profile's `cordis.patch.yml` — never a hand-edited
+   * patch file.
+   */
+  ctx.connection.fetch.register({
+    path: '/api/dsh-chat-polish.config',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: (request) =>
+      respond(async () => {
+        const body = await request.json().catch(() => {
+          throw badRequest('body is not valid JSON')
+        })
+        if (body === null || typeof body !== 'object') {
+          throw badRequest('body must be a JSON object')
+        }
+        const raw = body.polishModel
+        let next = null
+        if (raw !== undefined && raw !== null) {
+          if (
+            typeof raw !== 'object' || Array.isArray(raw) ||
+            typeof raw.provider !== 'string' || raw.provider.trim() === '' ||
+            typeof raw.model !== 'string' || raw.model.trim() === ''
+          ) {
+            throw badRequest('"polishModel" must be null or carry non-empty "provider" and "model"')
+          }
+          next = { provider: raw.provider.trim(), model: raw.model.trim() }
+          if (!modelServices) throw failed('model services are not available', 'unavailable')
+          if (!(await isModelListed(modelServices, next.provider, next.model))) {
+            throw badRequest(`model "${next.provider}/${next.model}" is not in the current model list`)
+          }
+        }
+        const entry = ctx.fiber?.entry
+        const editor = typeof ctx.get === 'function' ? ctx.get('configEditor') : undefined
+        if (entry === undefined || editor === undefined) {
+          throw failed('configuration cannot be saved in this profile', 'unavailable')
+        }
+        await editor.edit(entry, (current) => ({ ...current, polishModel: next }))
+        return json({ ok: true, saved: savedPolishModel() })
       }),
   })
 }

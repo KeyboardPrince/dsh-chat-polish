@@ -22,6 +22,14 @@ window.__ModuleLoader__.load({
     const POLISH_ROUTE = 'api/dsh-chat-polish.polish'
 
     /**
+     * The model-catalog read and the config write behind the detail-page
+     * picker. Same document-relative spelling as POLISH_ROUTE; the Host half
+     * owns both routes and the `polishModel` value they read and write.
+     */
+    const CATALOG_ROUTE = 'api/dsh-chat-polish.catalog'
+    const CONFIG_ROUTE = 'api/dsh-chat-polish.config'
+
+    /**
      * Cap on a draft the polish button will send. Must equal the Host's
      * MAX_POLISH_CHARS: the button checks first so the user gets the notice
      * without a round trip the route would reject anyway.
@@ -44,6 +52,7 @@ window.__ModuleLoader__.load({
       unavailable: 'polishErrUnavailable',
       timeout: 'polishErrTimeout',
       'bad-request': 'polishErrBadRequest',
+      'model-unavailable': 'polishErrModelUnavailable',
     }
 
     /** Locale namespace owned by this plugin. */
@@ -62,6 +71,14 @@ window.__ModuleLoader__.load({
         polishCancelled: 'Polish cancelled.',
         polishUndo: 'Undo polish',
         polishUndone: 'Undone. The draft is back to what it was before polishing.',
+        polishErrModelUnavailable: 'The polish model is unavailable. Pick another on the plugin details page.',
+        polishModelLabel: 'Polish model',
+        polishModelFollow: 'Follow the conversation model (default)',
+        polishModelSave: 'Save',
+        polishModelSaved: 'Saved',
+        polishModelInvalid: 'No longer available — choose again',
+        polishModelReload: 'Reload list',
+        polishModelErrSave: 'Save failed. Try again.',
       },
       zh: {
         polish: 'AI 润色',
@@ -75,6 +92,14 @@ window.__ModuleLoader__.load({
         polishCancelled: '已取消润色。',
         polishUndo: '撤销润色',
         polishUndone: '已撤销,输入框回到润色前的内容。',
+        polishErrModelUnavailable: '润色模型不可用，请在插件详情页重新选择。',
+        polishModelLabel: '润色模型',
+        polishModelFollow: '跟随对话模型（默认）',
+        polishModelSave: '保存',
+        polishModelSaved: '已保存',
+        polishModelInvalid: '已失效，请重新选择',
+        polishModelReload: '重新加载列表',
+        polishModelErrSave: '保存失败，请重试。',
       },
     }
 
@@ -399,6 +424,398 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * Resolve a saved `{provider, model}` reference against the catalog groups.
+     * The reference carries the ADAPTER ids (`group.id`, `model.id`) — the pair
+     * the Host feeds to `llm.stream` — while display uses the names. Returns
+     * the `{ group, model }` pair, or null when that model is no longer listed:
+     * the picker then shows the choice as invalid rather than putting it back
+     * into the menu.
+     */
+    function findModelEntry(groups, ref) {
+      if (ref == null) return null
+      for (const group of groups) {
+        if (group?.id !== ref.provider) continue
+        for (const model of group.models ?? []) {
+          if (model?.id === ref.model) return { group, model }
+        }
+      }
+      return null
+    }
+
+    /**
+     * The bundle-detail model picker — a grouped dropdown plus its own Save —
+     * rendered on the plugin's page through the keyed `plugins.bundle.config`
+     * slot. It reads the model catalog and writes `polishModel` through the
+     * Host's own fetch routes; the Client half keeps no state of its own.
+     *
+     * The dropdown is only a DRAFT: moving it changes nothing until Save POSTs
+     * it. Success is just the button's brief "Saved"; failure is one red line
+     * under the control — no toast, no navigation, no "currently active" line.
+     * A saved model that left the list shows as invalid on the trigger and is
+     * NOT offered in the menu; re-picking and saving repairs it. A failed
+     * catalog read keeps the control usable: it falls back to "follow the
+     * conversation model" plus a reload row that refetches in place.
+     *
+     * Styled from the host's tokens and the Plugin Manager's own control
+     * metrics (docs/dsh-ui-spec.md §5): the trigger and panel copy the host's
+     * dropdown (never a native `<select>`), the Save button its primary action.
+     */
+    const PolishModelConfig = function PolishModelConfig({ t }) {
+      const [catalog, setCatalog] = useState({ status: 'loading', groups: [] })
+      const [selected, setSelected] = useState(null)
+      const [saveState, setSaveState] = useState('idle')
+      const [menuOpen, setMenuOpen] = useState(false)
+      const [hover, setHover] = useState(null)
+      const wrapperRef = useRef(null)
+      const triggerRef = useRef(null)
+      const menuRef = useRef(null)
+      const saveTimerRef = useRef(null)
+
+      const followLabel = t?.('polishModelFollow') ?? 'Follow the conversation model (default)'
+      const invalidLabel = t?.('polishModelInvalid') ?? 'No longer available — choose again'
+      const reloadLabel = t?.('polishModelReload') ?? 'Reload list'
+      const saveLabel = t?.('polishModelSave') ?? 'Save'
+      const savedLabel = t?.('polishModelSaved') ?? 'Saved'
+      const saveErrorLabel = t?.('polishModelErrSave') ?? 'Save failed. Try again.'
+
+      // Read the catalog on mount. A failed read degrades to the reload row
+      // instead of blanking the control, so the picker stays usable as "follow".
+      const loadCatalog = useCallback(async () => {
+        setCatalog((current) => ({ ...current, status: 'loading' }))
+        try {
+          const response = await fetch(CATALOG_ROUTE, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({}),
+          })
+          const body = await response.json().catch(() => null)
+          if (!response.ok || body?.ok !== true || !Array.isArray(body.groups)) {
+            setCatalog({ status: 'error', groups: [] })
+            return
+          }
+          setCatalog({ status: 'ready', groups: body.groups })
+          // The draft opens on what is already saved, so the trigger shows the
+          // current value; a saved model that vanished is the one case where
+          // that value is no longer in the menu.
+          setSelected(body.saved ?? null)
+        } catch {
+          setCatalog({ status: 'error', groups: [] })
+        }
+      }, [])
+
+      useEffect(() => {
+        loadCatalog()
+      }, [loadCatalog])
+
+      // The brief "Saved" revert timer dies with the control.
+      useEffect(() => () => clearTimeout(saveTimerRef.current), [])
+
+      // Clicking outside the picker closes its menu.
+      useEffect(() => {
+        if (!menuOpen) return
+        const onPointerDown = (event) => {
+          if (!wrapperRef.current?.contains(event.target)) setMenuOpen(false)
+        }
+        document.addEventListener('mousedown', onPointerDown)
+        return () => document.removeEventListener('mousedown', onPointerDown)
+      }, [menuOpen])
+
+      // Opening the menu lands focus on the current choice (or the first row).
+      useEffect(() => {
+        if (!menuOpen) return
+        const rows = [...(menuRef.current?.querySelectorAll('[data-model-row]') ?? [])]
+        const checked = rows.find((row) => row.getAttribute('aria-checked') === 'true')
+        ;(checked ?? rows[0])?.focus()
+      }, [menuOpen])
+
+      const entry = findModelEntry(catalog.groups, selected)
+      const triggerLabel =
+        catalog.status !== 'ready' || selected === null
+          ? followLabel
+          : entry
+            ? `${entry.group.name} / ${entry.model.name}`
+            : invalidLabel
+
+      const closeMenu = useCallback(() => {
+        setMenuOpen(false)
+        triggerRef.current?.focus()
+      }, [])
+
+      // Arrows walk the rows (and cycle), Home/End jump; Esc closes and returns
+      // focus to the trigger. Enter/Space fall through to the row buttons.
+      const onMenuKeyDown = (event) => {
+        const rows = [...(menuRef.current?.querySelectorAll('[data-model-row]') ?? [])]
+        if (rows.length === 0) return
+        const index = rows.indexOf(document.activeElement)
+        if (event.key === 'ArrowDown') {
+          event.preventDefault()
+          rows[(index + 1) % rows.length]?.focus()
+        } else if (event.key === 'ArrowUp') {
+          event.preventDefault()
+          rows[(index - 1 + rows.length) % rows.length]?.focus()
+        } else if (event.key === 'Home') {
+          event.preventDefault()
+          rows[0]?.focus()
+        } else if (event.key === 'End') {
+          event.preventDefault()
+          rows[rows.length - 1]?.focus()
+        } else if (event.key === 'Escape') {
+          event.preventDefault()
+          closeMenu()
+        }
+      }
+
+      const pick = (value) => {
+        setSelected(value)
+        setMenuOpen(false)
+        triggerRef.current?.focus()
+      }
+
+      const save = useCallback(async () => {
+        setSaveState('saving')
+        try {
+          const response = await fetch(CONFIG_ROUTE, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ polishModel: selected }),
+          })
+          const body = await response.json().catch(() => null)
+          if (!response.ok || body?.ok !== true) {
+            setSaveState('error')
+            return
+          }
+          setSaveState('saved')
+          clearTimeout(saveTimerRef.current)
+          saveTimerRef.current = setTimeout(() => setSaveState('idle'), 1500)
+        } catch {
+          setSaveState('error')
+        }
+      }, [selected])
+
+      // --- host-token styles (docs/dsh-ui-spec.md §5, §9) ---------------------
+      const labelStyle = {
+        fontSize: 14,
+        lineHeight: '22px',
+        fontWeight: 500,
+        color: 'var(--dsw-alias-label-primary)',
+      }
+      const triggerStyle = {
+        height: 36,
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 12,
+        minWidth: 220,
+        padding: '0 14px',
+        border: 0,
+        borderRadius: 'var(--dsw-radius-md, 12px)',
+        background:
+          hover === 'trigger'
+            ? 'var(--dsw-alias-interactive-bg-hover)'
+            : 'var(--dsw-alias-bg-module-platform)',
+        color: 'var(--dsw-alias-label-primary)',
+        fontSize: 14,
+        lineHeight: '22px',
+        cursor: 'pointer',
+        outlineOffset: 2,
+      }
+      const saveStyle = {
+        height: 36,
+        padding: '0 14px',
+        border: 0,
+        borderRadius: 'var(--dsw-radius-md, 12px)',
+        background:
+          hover === 'save'
+            ? 'var(--dsw-alias-button-primary-hover)'
+            : 'var(--dsw-alias-button-primary-fill)',
+        color: 'var(--dsw-alias-label-primary-foreground)',
+        fontSize: 14,
+        lineHeight: '22px',
+        cursor: saveState === 'saving' ? 'not-allowed' : 'pointer',
+        opacity: saveState === 'saving' ? 0.4 : 1,
+        outlineOffset: 2,
+      }
+      const menuStyle = {
+        position: 'absolute',
+        top: 'calc(100% + 4px)',
+        left: 0,
+        zIndex: 10,
+        display: 'flex',
+        flexDirection: 'column',
+        minWidth: 144,
+        maxWidth: 'min(360px, calc(100vw - 32px))',
+        maxHeight: 'min(360px, 60vh)',
+        overflowY: 'auto',
+        scrollbarGutter: 'stable',
+        padding: 4,
+        border: 0,
+        borderRadius: 'var(--dsw-radius-lg, 16px)',
+        background: 'var(--dsw-menu-surface-fill)',
+        backdropFilter: 'var(--dsw-menu-backdrop-filter)',
+        boxShadow: 'var(--dsw-elevation-prominent)',
+      }
+      const rowStyle = (key) => ({
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+        width: '100%',
+        minHeight: 34,
+        padding: '6px 8px',
+        border: 0,
+        borderRadius: 'var(--dsw-radius-md, 12px)',
+        background: hover === `row:${key}` ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
+        // Selected rows add no fill (the host's menu keeps `background:
+        // transparent`); the check glyph at the row end is the only marker.
+        color: 'var(--dsw-alias-label-primary)',
+        fontSize: 13,
+        lineHeight: '20px',
+        textAlign: 'left',
+        cursor: 'pointer',
+        outlineOffset: -2,
+      })
+      const headerStyle = {
+        padding: '6px 8px',
+        color: 'var(--dsw-alias-label-secondary)',
+        fontSize: 11,
+        lineHeight: '17px',
+        fontWeight: 500,
+      }
+      const checkGlyph = h(
+        'svg',
+        { width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', strokeWidth: 1 },
+        h('path', { d: 'M2.25 8.5L5.49732 11.7473C5.90519 12.1552 6.57263 12.1344 6.95426 11.7018L13.75 4' }),
+      )
+
+      return h(
+        'div',
+        { ref: wrapperRef, style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '12px 0' } },
+        h('div', { style: labelStyle }, t?.('polishModelLabel') ?? 'Polish model'),
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+          // Trigger + its menu share one positioned box so the panel anchors
+          // under the trigger (the plugin has no portal — see ui-spec §5.5).
+          h(
+            'div',
+            { style: { position: 'relative', display: 'inline-flex' } },
+            h(
+              'button',
+              {
+                ref: triggerRef,
+                type: 'button',
+                'data-model-trigger': '',
+                'aria-haspopup': 'menu',
+                'aria-expanded': menuOpen ? 'true' : 'false',
+                onClick: () => setMenuOpen((open) => !open),
+                onMouseEnter: () => setHover('trigger'),
+                onMouseLeave: () => setHover((current) => (current === 'trigger' ? null : current)),
+                style: triggerStyle,
+              },
+              h('span', null, triggerLabel),
+              h(
+                'svg',
+                { width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', strokeWidth: 1 },
+                h('path', { d: 'M4 6L7.29289 9.29289C7.68342 9.68342 8.31658 9.68342 8.70711 9.29289L12 6' }),
+              ),
+            ),
+            menuOpen
+              ? h(
+                  'div',
+                  { ref: menuRef, role: 'menu', 'data-model-menu': '', onKeyDown: onMenuKeyDown, style: menuStyle },
+                  // First row: follow the conversation model (value null).
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      role: 'menuitemradio',
+                      'aria-checked': selected === null ? 'true' : 'false',
+                      'data-model-row': '',
+                      onClick: () => pick(null),
+                      onMouseEnter: () => setHover('row:follow'),
+                      onMouseLeave: () => setHover((current) => (current === 'row:follow' ? null : current)),
+                      style: rowStyle('follow'),
+                    },
+                    h('span', null, followLabel),
+                    selected === null ? checkGlyph : null,
+                  ),
+                  catalog.status === 'error'
+                    ? h(
+                        'button',
+                        {
+                          type: 'button',
+                          role: 'menuitem',
+                          'data-model-row': '',
+                          onClick: () => {
+                            setMenuOpen(false)
+                            loadCatalog()
+                          },
+                          onMouseEnter: () => setHover('row:reload'),
+                          onMouseLeave: () => setHover((current) => (current === 'row:reload' ? null : current)),
+                          style: rowStyle('reload'),
+                        },
+                        h('span', null, reloadLabel),
+                      )
+                    : catalog.groups.map((group) =>
+                        h(
+                          'div',
+                          { key: group.id, role: 'group', 'aria-label': group.name },
+                          h('div', { style: headerStyle }, group.name),
+                          (group.models ?? []).map((model) => {
+                            const key = `${group.id}/${model.id}`
+                            const checked =
+                              selected !== null && selected.provider === group.id && selected.model === model.id
+                            return h(
+                              'button',
+                              {
+                                key,
+                                type: 'button',
+                                role: 'menuitemradio',
+                                'aria-checked': checked ? 'true' : 'false',
+                                'data-model-row': '',
+                                onClick: () => pick({ provider: group.id, model: model.id }),
+                                onMouseEnter: () => setHover(`row:${key}`),
+                                onMouseLeave: () => setHover((current) => (current === `row:${key}` ? null : current)),
+                                style: rowStyle(key),
+                              },
+                              h('span', null, `${group.name} / ${model.name}`),
+                              checked ? checkGlyph : null,
+                            )
+                          }),
+                        ),
+                      ),
+                )
+              : null,
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              'data-model-save': '',
+              disabled: saveState === 'saving',
+              onClick: save,
+              onMouseEnter: () => setHover('save'),
+              onMouseLeave: () => setHover((current) => (current === 'save' ? null : current)),
+              style: saveStyle,
+            },
+            saveState === 'saved' ? savedLabel : saveLabel,
+          ),
+        ),
+        saveState === 'error'
+          ? h(
+              'div',
+              {
+                role: 'alert',
+                'data-model-error': '',
+                style: { color: 'var(--dsw-alias-state-error-primary)', fontSize: 13, lineHeight: '20px' },
+              },
+              saveErrorLabel,
+            )
+          : null,
+      )
+    }
+
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
@@ -471,6 +888,22 @@ window.__ModuleLoader__.load({
                 PolishIcon,
               )
             }),
+            // The detail-page model picker. `plugins.bundle.config` is a KEYED
+            // slot: the owner dispatches `entryKey` = `pkg.name`, so `key` is
+            // this bundle's package name and the entry lands on its own page
+            // only. The slot passes just `{ view: 'page' }` and no form — the
+            // control saves through its own route (PluginManagerPage.tsx:822).
+            // `locale: NS` is the generic option that hands the component `t`.
+            ctx.slots.inject('plugins.bundle.config', () =>
+              ctx.slots.register(
+                {
+                  name: 'plugins.bundle.config',
+                  key: 'dsh-chat-polish',
+                  locale: NS,
+                },
+                PolishModelConfig,
+              ),
+            ),
           ],
           'dsh-chat-polish: composer seat',
         )
