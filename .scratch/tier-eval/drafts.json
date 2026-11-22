@@ -1,0 +1,130 @@
+{
+  "runner": {
+    "models": ["auto/deepseek-v4.1-flash"],
+    "provider": "magpie",
+    "repeats": 3
+  },
+  "drafts": [
+    { "id": "q1", "cat": "question", "expect": "conservative", "clarify": false,
+      "text": "这个函数为什么返回 undefined？帮我解释下",
+      "pasted": [], "facts": [], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "q2", "cat": "question", "expect": "conservative", "clarify": false,
+      "text": "你觉得 Rust 和 Go 哪个适合写命令行工具？说说理由",
+      "pasted": [], "facts": [], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "q3", "cat": "question", "expect": "conservative", "clarify": false,
+      "text": "这个报错是啥意思？\n```\nECONNREFUSED 127.0.0.1:5432\n```",
+      "pasted": ["ECONNREFUSED 127.0.0.1:5432"], "facts": [], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "q4", "cat": "question", "expect": "conservative", "clarify": false,
+      "text": "昨天说的那个分库方案还有没有别的坑？",
+      "pasted": [], "facts": ["分库"], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "q5", "cat": "question", "expect": "conservative", "clarify": false,
+      "text": "为什么 CI 上第二次构建没有走缓存？",
+      "pasted": [], "facts": ["缓存"], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "s1", "cat": "task", "expect": "standard", "clarify": true,
+      "text": "帮我写个脚本批量重命名图片",
+      "pasted": [], "facts": ["重命名"], "forbid": ["robustness", "new-action", "invented-value"] },
+
+    { "id": "s2", "cat": "task", "expect": "standard", "clarify": false,
+      "text": "把这段 SQL 改成用 JOIN，别用子查询",
+      "pasted": [], "facts": ["JOIN", "子查询"], "forbid": ["robustness", "new-action", "invented-value"] },
+
+    { "id": "s3", "cat": "task", "expect": "standard", "clarify": false,
+      "text": "写个正则提取日志里的时间戳，给我个例子",
+      "pasted": [], "facts": ["时间戳"], "forbid": ["robustness", "new-action", "invented-value"] },
+
+    { "id": "s4", "cat": "task", "expect": "standard", "clarify": false,
+      "text": "把这个 README 翻译成英文",
+      "pasted": [], "facts": ["README"], "forbid": ["robustness", "new-action", "invented-value"] },
+
+    { "id": "s5", "cat": "task", "expect": "standard", "clarify": true,
+      "text": "帮我给这个接口的错误处理补一下",
+      "pasted": [], "facts": ["错误处理"], "forbid": ["robustness", "new-action", "invented-value"] },
+
+    { "id": "e1", "cat": "multi", "expect": "expand", "clarify": false,
+      "text": "写个批量重命名脚本：支持中文文件名，出错跳过继续，最后把没改成功的列出来",
+      "pasted": [], "facts": ["中文", "跳过", "没改成功"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "e2", "cat": "multi", "expect": "expand", "clarify": false,
+      "text": "先跑一遍全量同步，跑完把耗时告诉我",
+      "pasted": [], "facts": ["全量同步", "耗时"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "e3", "cat": "multi", "expect": "expand", "clarify": false,
+      "text": "写个爬虫：只抓列表页，失败重试三次，结果存 CSV",
+      "pasted": [], "facts": ["只抓列表页", "三次", "CSV"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "e4", "cat": "multi", "expect": "expand", "clarify": false,
+      "text": "重构这个函数：拆成两个、补上类型，行为不变，性能不能变差",
+      "pasted": [], "facts": ["不变", "不能变差"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "e5", "cat": "multi", "expect": "expand", "clarify": false,
+      "text": "给这个 CLI 加 --dry-run，加完跑一遍示例确认输出对",
+      "pasted": [], "facts": ["--dry-run", "示例"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "r1", "cat": "run", "expect": "expand", "clarify": false,
+      "text": "改完跑一下测试确认没问题",
+      "pasted": [], "facts": ["测试"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "r2", "cat": "run", "expect": "expand", "clarify": false,
+      "text": "把依赖升到最新，然后跑一遍测试",
+      "pasted": [], "facts": ["测试"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "r3", "cat": "run", "expect": "expand", "clarify": true,
+      "text": "调一下这个参数，调完跑个基准看快没快",
+      "pasted": [], "facts": ["基准"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "r4", "cat": "run", "expect": "expand", "clarify": false,
+      "text": "部署到 staging 验证一下登录流程",
+      "pasted": [], "facts": ["staging", "登录"], "forbid": ["invented-value"] },
+
+    { "id": "r5", "cat": "run", "expect": "expand", "clarify": false,
+      "text": "跑一下 lint 看还有啥问题",
+      "pasted": [], "facts": ["lint"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "p1", "cat": "paste", "expect": "standard", "clarify": true, "known": "wobbly",
+      "text": "TypeError: Cannot read properties of undefined\n    at foo (src/foo.js:12:5)\n帮我看看",
+      "pasted": ["TypeError: Cannot read properties of undefined\n    at foo (src/foo.js:12:5)"],
+      "facts": [], "forbid": ["answer", "new-action", "invented-value"] },
+
+    { "id": "p2", "cat": "paste", "expect": "conservative", "clarify": false,
+      "text": "这个 JSON 样例是不是有问题：\n```json\n{ \"a\": 1, }\n```",
+      "pasted": ["{ \"a\": 1, }"], "facts": [], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "p3", "cat": "paste", "expect": "standard", "clarify": true,
+      "text": "帮我修一下这个函数，报错在这：\n    at parse (src/a.ts:8:5)",
+      "pasted": ["    at parse (src/a.ts:8:5)"], "facts": [], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "p4", "cat": "paste", "expect": "standard", "clarify": false,
+      "text": "日志贴这，帮我找找哪一步卡住了：\n2024-01-01 start\n2024-01-01 step1 ok\n2024-01-01 step2 slow",
+      "pasted": ["2024-01-01 start\n2024-01-01 step1 ok\n2024-01-01 step2 slow"],
+      "facts": ["卡住"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "p5", "cat": "paste", "expect": "standard", "clarify": false,
+      "text": "改一下这个正则，它漏了带引号的情况：/^[a-z]+$/g",
+      "pasted": ["/^[a-z]+$/g"], "facts": ["引号"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "b1", "cat": "boundary", "expect": "standard", "clarify": true, "known": "wobbly",
+      "text": "优化一下性能",
+      "pasted": [], "facts": [], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "b2", "cat": "boundary", "expect": "standard", "clarify": "either", "known": "wobbly",
+      "text": "这个接口能不能加个限流",
+      "pasted": [], "facts": ["限流"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "b3", "cat": "boundary", "expect": "conservative", "clarify": false,
+      "text": "这个报错啥意思",
+      "pasted": [], "facts": [], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "b4", "cat": "boundary", "expect": "standard", "clarify": true,
+      "text": "帮我看看这个报错",
+      "pasted": [], "facts": [], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "b5", "cat": "boundary", "expect": "standard", "clarify": true,
+      "text": "弄一下那个导入的 bug",
+      "pasted": [], "facts": ["导入"], "forbid": ["new-action", "invented-value"] }
+  ]
+}

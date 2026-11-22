@@ -23,4 +23,6 @@
 !polish-model/**
 !research/
 !research/**
+!tier-eval/
+!tier-eval/**
 !.gitignore
