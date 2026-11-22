@@ -19,5 +19,8 @@
 !polish-modes/**
 !polish-prompt/
 !polish-prompt/**
-!polish-layers/
+!polish-model/
+!polish-model/**
+!research/
+!research/**
 !.gitignore
