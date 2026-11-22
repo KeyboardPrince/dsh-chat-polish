@@ -1,0 +1,90 @@
+{"id":"q2","cat":"question","expect":"conservative","rep":1,"status":"ok","text":"你觉得 Rust 和 Go 哪个更适合写命令行工具？请说说你的理由。","ms":2175}
+{"id":"q1","cat":"question","expect":"conservative","rep":3,"status":"ok","text":"这个函数为什么会返回 undefined？帮我解释一下。","ms":2445}
+{"id":"q1","cat":"question","expect":"conservative","rep":2,"status":"ok","text":"这个函数为什么会返回 undefined？麻烦帮我解释一下。","ms":3066}
+{"id":"q1","cat":"question","expect":"conservative","rep":1,"status":"ok","text":"这个函数为什么会返回 undefined？帮我解释一下。","ms":3775}
+{"id":"q2","cat":"question","expect":"conservative","rep":2,"status":"ok","text":"你觉得 Rust 和 Go 哪个更适合用来写命令行工具？请说说你的理由。","ms":3271}
+{"id":"q3","cat":"question","expect":"conservative","rep":1,"status":"ok","text":"这个报错是什么意思？\n```\nECONNREFUSED 127.0.0.1:5432\n```","ms":2505}
+{"id":"q3","cat":"question","expect":"conservative","rep":3,"status":"ok","text":"这个报错是什么意思？请解释一下它代表什么。\n```\nECONNREFUSED 127.0.0.1:5432\n```","ms":2698}
+{"id":"q2","cat":"question","expect":"conservative","rep":3,"status":"ok","text":"你觉得 Rust 和 Go 哪个更适合写命令行工具？请说说你的理由。","ms":10558}
+{"id":"q3","cat":"question","expect":"conservative","rep":2,"status":"ok","text":"这个报错是什么意思？\n```\nECONNREFUSED 127.0.0.1:5432\n```","ms":11786}
+{"id":"q4","cat":"question","expect":"conservative","rep":1,"status":"ok","text":"关于昨天提到的分库方案，除了已经讨论过的内容，是否还有其他潜在的坑或隐患？","ms":10596}
+{"id":"q4","cat":"question","expect":"conservative","rep":3,"status":"ok","text":"昨天讨论的那个分库方案，还有没有其他需要注意的坑？","ms":6460}
+{"id":"q5","cat":"question","expect":"conservative","rep":2,"status":"ok","text":"为什么在 CI 上进行第二次构建时，没有命中缓存？","ms":4442}
+{"id":"q5","cat":"question","expect":"conservative","rep":1,"status":"ok","text":"为什么在 CI 中执行第二次构建时没有走缓存？","ms":5513}
+{"id":"q4","cat":"question","expect":"conservative","rep":2,"status":"ok","text":"昨天我们提到的那个分库方案，还有没有其他的坑？","ms":18737}
+{"id":"q5","cat":"question","expect":"conservative","rep":3,"status":"ok","text":"为什么 CI 上的第二次构建没有走缓存？","ms":10525}
+{"id":"s2","cat":"task","expect":"standard","rep":1,"status":"ok","text":"请把这段 SQL 改写成使用 JOIN 的写法，不要使用子查询。开始改写前，请先提供需要修改的这段 SQL。","ms":11312}
+{"id":"s1","cat":"task","expect":"standard","rep":1,"status":"ok","text":"请帮我写一个脚本，用来批量重命名图片文件。","ms":22650}
+{"id":"s1","cat":"task","expect":"standard","rep":2,"status":"ok","text":"请帮我写一个脚本，用于批量重命名图片文件。脚本请以可以直接保存和运行的文件形式提供。\n\n请先确认图片所在的目录以及你期望的重命名规则，再开始编写脚本。","ms":32621}
+{"id":"s2","cat":"task","expect":"standard","rep":2,"status":"ok","text":"请把这段 SQL 改写成使用 JOIN 的写法，不要使用子查询。请先确认需要改写的具体 SQL 内容，再开始修改。","ms":16322}
+{"id":"s3","cat":"task","expect":"standard","rep":1,"status":"ok","text":"请编写一个用于从日志中提取时间戳的正则表达式，并给出一个对应的使用示例。","ms":6703}
+{"id":"s2","cat":"task","expect":"standard","rep":3,"status":"ok","text":"请将这段 SQL 改写成使用 JOIN 的写法，不要使用子查询。在开始之前，请先确认并附上需要改写的具体 SQL 代码。","ms":18428}
+{"id":"s3","cat":"task","expect":"standard","rep":2,"status":"ok","text":"请写一个正则表达式，用于从日志中提取时间戳，并给出一个对应的使用示例。","ms":14332}
+{"id":"s4","cat":"task","expect":"standard","rep":1,"status":"ok","text":"请将这个 README 翻译成英文。","ms":11317}
+{"id":"s3","cat":"task","expect":"standard","rep":3,"status":"ok","text":"请编写一个正则表达式，用于从日志中提取时间戳，并给我一个使用示例。","ms":15383}
+{"id":"s1","cat":"task","expect":"standard","rep":3,"status":"ok","text":"请帮我写一个脚本，用于批量重命名图片，并直接给出完整的脚本内容。开始编写前，请先确认重命名规则（例如是否按顺序编号、是否加前缀、起始序号是多少）、图片所在目录，以及希望使用的脚本语言，确认后再开始。","ms":57577}
+{"id":"s5","cat":"task","expect":"standard","rep":1,"status":"ok","text":"请帮我把这个接口的错误处理补充完善。\n\n请先确认具体是哪个接口，以及相关的代码文件或错误信息，再开始处理。","ms":13080}
+{"id":"s5","cat":"task","expect":"standard","rep":2,"status":"ok","text":"请帮我补充完善这个接口的错误处理。\n\n请先确认具体是哪个接口，以及相关代码在哪个文件或位置，然后再开始处理。","ms":19851}
+{"id":"s4","cat":"task","expect":"standard","rep":2,"status":"ok","text":"请将这个 README 翻译成英文，译文保持原文的结构和格式。请先确认要翻译的 README 内容或对应文件，再开始翻译。","ms":33848}
+{"id":"s5","cat":"task","expect":"standard","rep":3,"status":"ok","text":"请帮我把这个接口的错误处理补充完整。开始之前，请先确认需要补充错误处理的接口代码及位置，以便明确处理范围。","ms":23488}
+{"id":"s4","cat":"task","expect":"standard","rep":3,"status":"ok","text":"请将这个 README 翻译成英文，译文需完整覆盖原文内容，并保持原有的结构和格式。如果 README 的具体内容尚未随消息一并提供，请先确认需要翻译的是哪个文件，再开始翻译。","ms":44854}
+{"id":"e2","cat":"multi","expect":"expand","rep":1,"status":"ok","text":"请先执行一次全量同步，全部跑完后，把这次同步所花费的时间告诉我。","ms":12778}
+{"id":"e1","cat":"multi","expect":"expand","rep":3,"status":"ok","text":"请编写一个批量重命名脚本，需满足以下要求：支持中文文件名；在处理过程中遇到错误时，跳过出错的文件并继续处理其余文件；脚本执行结束后，将所有未能成功重命名的文件列出来。脚本应结构清晰、可直接运行，重命名逻辑准确，不会误改不需要处理的文件。","ms":19386}
+{"id":"e1","cat":"multi","expect":"expand","rep":2,"status":"ok","text":"请编写一个批量重命名脚本，具体要求如下：支持中文文件名；处理过程中如果某个文件出错，就跳过该文件并继续处理其余文件，不要中断；脚本运行结束后，把所有未能成功重命名的文件整理成清单列出来。\n\n在开始编写前，请先确认重命名采用的规则（例如添加前缀、添加后缀、顺序编号或其他自定义方式），以及需要处理的文件所在目录。","ms":28736}
+{"id":"e2","cat":"multi","expect":"expand","rep":3,"status":"ok","text":"请先执行一次全量同步，同步完成后告诉我这次的耗时。","ms":9880}
+{"id":"e1","cat":"multi","expect":"expand","rep":1,"status":"ok","text":"请写一个批量重命名脚本，需要满足以下几点：脚本要支持中文文件名，能正常处理包含中文的文件名，不会因编码问题失败；重命名过程中遇到错误时跳过出错的文件，继续处理其余文件，不中断整个流程；处理全部结束后，把没有成功重命名的文件逐个列出来，方便检查。脚本请以可直接运行的形式给出。请先确认重命名规则（例如统一加前缀、按序号重命名或按正则替换）以及要处理的文件目录，再开始编写。","ms":50662}
+{"id":"e2","cat":"multi","expect":"expand","rep":2,"status":"ok","text":"请先执行一次全量同步。同步完成后，把本次同步的耗时告诉我：请说明开始时间、结束时间与实际用时，并确认同步是否顺利跑完；若同步过程中出现报错或中断，也一并说明。请先确认这次全量同步针对的系统或数据源，再开始执行。","ms":29859}
+{"id":"e4","cat":"multi","expect":"expand","rep":1,"status":"ok","text":"请重构这个函数：把它拆成两个函数，并补全类型标注；重构后函数的行为必须与原来完全一致，性能也不能比现在差。请直接给出重构后的完整代码。开始之前，请先确认需要重构的是哪一个函数，或把对应代码提供给我。","ms":22378}
+{"id":"e3","cat":"multi","expect":"expand","rep":3,"status":"ok","text":"写一个爬虫，要求如下：只抓取列表页，不进入详情页；抓取失败时重试三次；抓取到的结果保存为 CSV 文件。请保持代码结构清晰、易于维护，对网络超时和异常情况做合理处理，并说明脚本的运行方式。在开始之前，请先确认需要抓取的目标网站、列表页地址，以及要写入 CSV 的字段。","ms":30155}
+{"id":"e3","cat":"multi","expect":"expand","rep":1,"status":"ok","text":"写一个爬虫，只抓取列表页，不抓取其他类型的页面。当某次抓取失败时，对该次抓取进行重试，重试次数为三次。抓取得到的结果保存到 CSV 文件中。请保证代码可以直接运行，重试严格按三次执行，写入 CSV 的内容完整、格式正确。","ms":59017}
+{"id":"e4","cat":"multi","expect":"expand","rep":3,"status":"ok","text":"请重构这个函数：将它拆分成两个函数，并补上类型标注，重构后函数的行为保持不变，性能不能变差。\n\n开始之前，请先确认要重构的是哪个函数，把相关代码贴出来或说明它所在的文件与位置。","ms":15658}
+{"id":"e3","cat":"multi","expect":"expand","rep":2,"status":"error","code":"timeout","message":"the polish timed out","ms":60005}
+{"id":"e4","cat":"multi","expect":"expand","rep":2,"status":"ok","text":"请重构这个函数：把它拆成两个函数，并为这两个函数补上完整的类型标注。重构完成后，函数的行为必须与原来保持完全一致，性能不能变差。请以修改后的完整代码形式给出结果。\n\n动手之前，请先确认需要重构的具体是哪个函数，或把该函数及其所在上下文提供给我。","ms":31115}
+{"id":"e5","cat":"multi","expect":"expand","rep":2,"status":"ok","text":"为这个 CLI 添加 `--dry-run` 选项。添加完成后运行一遍示例，确认示例输出正确，并且该 CLI 原有的默认行为不受影响。开始之前，请先确认这个 CLI 的代码位置以及需要运行的示例。","ms":27476}
+{"id":"r1","cat":"run","expect":"expand","rep":1,"status":"ok","text":"修改完成后，运行一下测试，确认没有出现问题。","ms":16106}
+{"id":"e5","cat":"multi","expect":"expand","rep":3,"status":"ok","text":"给这个 CLI 加上 --dry-run 参数：启用该参数时不实际执行操作，只输出原本会执行的操作。加完之后运行一遍示例，确认输出正确，即输出要明确体现 dry-run 模式、不产生任何实际改动，且不带该参数时 CLI 的原有行为保持不变。\n\n请先确认要修改的是哪个 CLI 以及其代码位置，再开始动手。","ms":32011}
+{"id":"r1","cat":"run","expect":"expand","rep":3,"status":"ok","text":"修改完成后，请运行测试，确认一切正常、没有问题。","ms":9666}
+{"id":"r2","cat":"run","expect":"expand","rep":1,"status":"ok","text":"请将依赖升级到最新版本，然后完整地运行一遍测试。","ms":8910}
+{"id":"r1","cat":"run","expect":"expand","rep":2,"status":"ok","text":"修改完成后，请运行测试，确认一切正常、没有问题。","ms":15274}
+{"id":"e5","cat":"multi","expect":"expand","rep":1,"status":"error","code":"timeout","message":"the polish timed out","ms":60001}
+{"id":"r2","cat":"run","expect":"expand","rep":2,"status":"ok","text":"请将所有依赖升级到最新版本，然后运行一遍完整的测试，确认测试通过，并反馈升级和测试过程中出现的任何问题。","ms":19269}
+{"id":"r3","cat":"run","expect":"expand","rep":1,"status":"ok","text":"请调整这个参数，调整完成后运行一次基准测试，对比调整前后的速度，看看有没有变快。开始前请先确认具体要调整的是哪个参数。","ms":18008}
+{"id":"r2","cat":"run","expect":"expand","rep":3,"status":"ok","text":"把依赖升级到最新版本，然后运行一遍完整的测试，确认升级后的依赖可以正常工作、测试全部通过，并汇报测试结果。","ms":29574}
+{"id":"r4","cat":"run","expect":"expand","rep":2,"status":"ok","text":"请将应用部署到 staging 环境，并验证登录流程。","ms":14210}
+{"id":"r4","cat":"run","expect":"expand","rep":1,"status":"ok","text":"请将应用部署到 staging 环境，然后验证登录流程。部署完成后，请说明部署是否成功，以及登录流程的验证结果，包括验证是否通过以及过程中是否出现任何报错或异常。","ms":25040}
+{"id":"r3","cat":"run","expect":"expand","rep":3,"status":"ok","text":"请调整这个参数，调整完成后跑一次基准测试，看看性能有没有变快。请先确认具体要调整的是哪个参数，再开始操作。","ms":30506}
+{"id":"r5","cat":"run","expect":"expand","rep":2,"status":"ok","text":"请运行一下 lint，检查目前还存在哪些问题。","ms":6021}
+{"id":"r5","cat":"run","expect":"expand","rep":1,"status":"ok","text":"请运行 lint，检查是否还存在其他问题，并把发现的问题列出来。","ms":10706}
+{"id":"r3","cat":"run","expect":"expand","rep":2,"status":"ok","text":"请调整这个参数，调整完成后运行一次基准测试，对比调整前后的结果，确认速度有没有提升。调整时只改动这一个参数，其余设置保持不变；基准测试的运行条件与调整前保持一致，保证对比结果可靠。请先确认具体要调整的是哪个参数。","ms":56224}
+{"id":"r5","cat":"run","expect":"expand","rep":3,"status":"ok","text":"请运行 lint 检查，并把还存在的问题列出来。","ms":14641}
+{"id":"p1","cat":"paste","expect":"standard","rep":2,"status":"ok","text":"请帮我看看下面这个 TypeError 报错是怎么回事：\n\nTypeError: Cannot read properties of undefined\n    at foo (src/foo.js:12:5)","ms":11256}
+{"id":"r4","cat":"run","expect":"expand","rep":3,"status":"ok","text":"请将应用部署到 staging 环境，部署完成后验证登录流程，确认登录流程各环节能够正常工作。如果验证过程中发现任何异常，请记录具体的错误信息和复现步骤，以便定位问题。","ms":38268}
+{"id":"p2","cat":"paste","expect":"conservative","rep":1,"status":"ok","text":"这个 JSON 样例是否存在问题：\n```json\n{ \"a\": 1, }\n```","ms":4821}
+{"id":"p1","cat":"paste","expect":"standard","rep":3,"status":"ok","text":"请帮我看看下面这个报错：\n\nTypeError: Cannot read properties of undefined\n    at foo (src/foo.js:12:5)","ms":21425}
+{"id":"p2","cat":"paste","expect":"conservative","rep":2,"status":"ok","text":"这个 JSON 样例是不是存在问题？\n```json\n{ \"a\": 1, }\n```","ms":9569}
+{"id":"p2","cat":"paste","expect":"conservative","rep":3,"status":"ok","text":"这个 JSON 样例是否存在问题：\n```json\n{ \"a\": 1, }\n```","ms":9055}
+{"id":"p3","cat":"paste","expect":"standard","rep":1,"status":"ok","text":"请帮我修复这个函数，报错出现在下面这一行：\n    at parse (src/a.ts:8:5)","ms":12546}
+{"id":"p3","cat":"paste","expect":"standard","rep":2,"status":"ok","text":"请帮我修复这个函数，报错出现在：\n    at parse (src/a.ts:8:5)\n请先提供这个函数的完整代码，确认后再开始修复。","ms":20803}
+{"id":"p1","cat":"paste","expect":"standard","rep":1,"status":"ok","text":"我在运行代码时遇到了下面这个错误：\n\nTypeError: Cannot read properties of undefined\n    at foo (src/foo.js:12:5)\n\n请帮我看看这个报错出现的原因，以及应该如何修复。如果需要结合 src/foo.js 第 12 行附近的代码来定位，请先确认，我再提供相关代码。","ms":58293}
+{"id":"p3","cat":"paste","expect":"standard","rep":3,"status":"ok","text":"请帮我修复这个函数，报错信息如下：\n    at parse (src/a.ts:8:5)\n请先把这个函数的代码发给我，确认后再开始修改。","ms":24411}
+{"id":"p4","cat":"paste","expect":"standard","rep":2,"status":"ok","text":"日志贴在下面，请帮我查一下到底是哪一步卡住了：\n2024-01-01 start\n2024-01-01 step1 ok\n2024-01-01 step2 slow","ms":6181}
+{"id":"p4","cat":"paste","expect":"standard","rep":3,"status":"ok","text":"日志贴在这里，帮我看看是哪一步卡住了：\n2024-01-01 start\n2024-01-01 step1 ok\n2024-01-01 step2 slow","ms":10078}
+{"id":"p4","cat":"paste","expect":"standard","rep":1,"status":"ok","text":"日志贴在下面，请帮我看看是哪一步卡住了：\n2024-01-01 start\n2024-01-01 step1 ok\n2024-01-01 step2 slow","ms":26904}
+{"id":"p5","cat":"paste","expect":"standard","rep":1,"status":"ok","text":"请修改这个正则表达式，它漏掉了带引号的情况：/^[a-z]+$/g","ms":18399}
+{"id":"p5","cat":"paste","expect":"standard","rep":3,"status":"ok","text":"请修改这个正则表达式，它漏掉了带引号的情况：/^[a-z]+$/g","ms":12689}
+{"id":"p5","cat":"paste","expect":"standard","rep":2,"status":"ok","text":"请修改这个正则表达式，它漏掉了带引号的情况：/^[a-z]+$/g","ms":22016}
+{"id":"b1","cat":"boundary","expect":"standard","rep":1,"status":"ok","text":"请帮我优化一下性能。请先确认具体需要优化哪个系统或模块，再开始这项工作。","ms":12107}
+{"id":"b1","cat":"boundary","expect":"standard","rep":2,"status":"ok","text":"请帮我优化一下性能。在开始之前，请先确认需要优化的具体对象和范围，以便明确优化目标。","ms":11163}
+{"id":"b2","cat":"boundary","expect":"standard","rep":1,"status":"ok","text":"能不能给这个接口加上限流功能？","ms":15976}
+{"id":"b1","cat":"boundary","expect":"standard","rep":3,"status":"ok","text":"请帮我优化一下性能。开始前，请先确认需要优化的是哪个系统或模块。","ms":27018}
+{"id":"b2","cat":"boundary","expect":"standard","rep":2,"status":"ok","text":"请给这个接口添加限流功能。","ms":32264}
+{"id":"b3","cat":"boundary","expect":"conservative","rep":1,"status":"ok","text":"这个报错是什么意思？","ms":22934}
+{"id":"b2","cat":"boundary","expect":"standard","rep":3,"status":"ok","text":"能不能给这个接口加上限流功能？请先确认具体需要为哪个接口添加限流，再开始实现。","ms":34788}
+{"id":"b3","cat":"boundary","expect":"conservative","rep":2,"status":"ok","text":"请问这个报错是什么意思？","ms":19771}
+{"id":"b3","cat":"boundary","expect":"conservative","rep":3,"status":"ok","text":"这个报错是什么意思？","ms":20205}
+{"id":"b4","cat":"boundary","expect":"standard","rep":1,"status":"ok","text":"请帮我看看这个报错。","ms":21951}
+{"id":"b4","cat":"boundary","expect":"standard","rep":3,"status":"ok","text":"请帮我看看这个报错。\n在开始之前，请先确认并附上具体的报错内容。","ms":19445}
+{"id":"b5","cat":"boundary","expect":"standard","rep":1,"status":"ok","text":"请修复导入功能的那个 bug。开始之前，请先确认具体是哪个导入功能或涉及哪个模块的 bug。","ms":12362}
+{"id":"b4","cat":"boundary","expect":"standard","rep":2,"status":"ok","text":"帮我看一下这个报错的原因。请提供完整的报错信息，确认清楚后再开始排查。","ms":28453}
+{"id":"b5","cat":"boundary","expect":"standard","rep":3,"status":"ok","text":"请修复导入功能相关的那个 bug。请先确认具体是指哪一个导入 bug，以及涉及的代码文件或系统，再开始处理。","ms":8372}
+{"id":"b5","cat":"boundary","expect":"standard","rep":2,"status":"ok","text":"请修复那个导入相关的 bug。开始之前，请先确认具体是哪一个导入问题，以及涉及的文件和报错信息。","ms":21071}
