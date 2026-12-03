@@ -231,11 +231,85 @@ function failed(message, code) {
  * @param {string} text
  * @returns {string}
  */
-function sanitizeSuggestion(text) {
+function sanitizeSuggestion(text, original = '') {
   let out = String(text).replace(/\r\n?/g, '\n')
   const fenced = out.match(/^\s*```[\w-]*\n([\s\S]*?)\n?```\s*$/)
   if (fenced) out = fenced[1]
+  if (!String(original).trim().toLowerCase().startsWith('<draft>')) {
+    const draftWrapped = out.match(/^\s*<draft>\s*\n?([\s\S]*?)\n?\s*<\/draft>\s*$/i)
+    if (draftWrapped) out = draftWrapped[1]
+  }
   return out.trim()
+}
+
+/**
+ * Extract closed CommonMark fenced code blocks from `text` and replace each
+ * with a collision-free placeholder token so the model never has to copy or
+ * risk altering pasted code/logs. Unclosed fences at EOF are left untouched.
+ *
+ * @param {string} text
+ * @returns {{ text: string, blocks: { token: string, content: string }[] }}
+ */
+function extractFencedBlocks(text) {
+  const normalized = String(text).replace(/\r\n?/g, '\n')
+  const lines = normalized.split('\n')
+  let prefix = 'DSH_PASTE'
+  let suffix = 0
+  while (normalized.includes(`[[${prefix}_`)) {
+    suffix += 1
+    prefix = `DSH_PASTE_${suffix}`
+  }
+
+  const blocks = []
+  const out = []
+  let i = 0
+  while (i < lines.length) {
+    const open = lines[i].match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    const isBacktick = open?.[1]?.[0] === '`'
+    if (open && (!isBacktick || !open[2].includes('`'))) {
+      const fenceChar = open[1][0]
+      const fenceLen = open[1].length
+      const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`)
+      let closeIndex = -1
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (closeRe.test(lines[j])) {
+          closeIndex = j
+          break
+        }
+      }
+      if (closeIndex !== -1) {
+        const token = `[[${prefix}_${blocks.length}]]`
+        blocks.push({ token, content: lines.slice(i, closeIndex + 1).join('\n') })
+        out.push(token)
+        i = closeIndex + 1
+        continue
+      }
+    }
+    out.push(lines[i])
+    i += 1
+  }
+
+  return { text: out.join('\n'), blocks }
+}
+
+/**
+ * Restore extracted fenced code blocks into the polished text. Every token
+ * must appear exactly once; missing, altered, or duplicated tokens fail loudly.
+ *
+ * @param {string} text
+ * @param {{ token: string, content: string }[]} blocks
+ * @returns {string}
+ */
+function restoreFencedBlocks(text, blocks) {
+  if (blocks.length === 0) return text
+  let restored = text
+  for (const { token, content } of blocks) {
+    if (restored.split(token).length - 1 !== 1) {
+      throw failed('the model altered or dropped a pasted code block', 'model-output')
+    }
+    restored = restored.replace(token, () => content)
+  }
+  return restored
 }
 
 /**
@@ -397,8 +471,6 @@ async function rewritePrompt(
     system,
     maxChars,
     override = null,
-    effort = null,
-    forceAuto = false,
     signal = null,
     capabilities = null,
     timeoutMs = EDIT_TIMEOUT_MS,
@@ -411,17 +483,10 @@ async function rewritePrompt(
     throw failed('no model is selected in this profile', 'unavailable')
   }
 
-  // An explicit 思考档位 replaces the automatic hint entirely; 自动 (null)
-  // keeps the behaviour of asking for "off" when the model offers that switch.
-  // `forceAuto` is stricter: it sends NO effort at all (the channel default),
-  // which is what a pinned polish model does — the session's effort id must
-  // never leak into a model it was not chosen for.
+  // Always ask for "off" when the model offers a no-thinking switch, and
+  // otherwise let the channel use its own default.
   const caps = capabilities ?? (await resolveModelCapabilities(llmCtx, provider, model))
-  const effectiveEffort = forceAuto
-    ? undefined
-    : effort !== null
-      ? effort
-      : caps.offEffort
+  const effectiveEffort = caps.offEffort
   const { maxTokens } = caps
   const base = {
     provider,
@@ -431,11 +496,9 @@ async function rewritePrompt(
     messages: [
       {
         role: 'user',
-        // The draft comes FIRST and the output directive LAST. A model uses
-        // the ends of its context best, and this call is a replacement: the
-        // reply IS the new draft. With the instruction last and the draft
-        // before it, the last thing read about the task was the instruction and
-        // the last thing read at all was the user's own text.
+        // The draft comes FIRST inside explicit `<draft>` boundaries and the
+        // output directive LAST. A model uses the ends of its context best, and
+        // this call is a replacement: the reply IS the new draft.
         // Content MUST be an array of blocks, not a bare string: the pi-ai
         // adapter (used by the magpie provider) calls `message.content.some()`
         // while normalising history and throws on a string, which its stream
@@ -444,7 +507,7 @@ async function rewritePrompt(
         content: [
           {
             type: 'text',
-            text: `My draft:\n${prompt}\n\n${instruction}\n\nOutput the finished draft and nothing else.`,
+            text: `<draft>\n${prompt}\n</draft>\n\n${instruction}\n\nOutput the finished draft and nothing else.`,
           },
         ],
       },
@@ -470,28 +533,22 @@ async function rewritePrompt(
     Math.max(1, deadline - Date.now()),
   )
   record(`effort=${effectiveEffort ?? 'channel-default'} maxTokens=none`, result)
-  if (sanitizeSuggestion(result.text) === '' && (effectiveEffort !== undefined || maxTokens !== undefined)) {
+  if (sanitizeSuggestion(result.text, prompt) === '' && (effectiveEffort !== undefined || maxTokens !== undefined)) {
     const remaining = deadline - Date.now()
     if (remaining <= 0) throw failed('the polish timed out', 'timeout')
-    // An explicit 思考档位 is the user's standing choice for THIS polish, so
-    // the retry keeps it; only an automatic "off" hint is dropped, because the
-    // first call's emptiness is evidence that the channel answers the other
-    // shape (channel-default thinking plus an explicit output cap).
-    const retryEffort = forceAuto ? undefined : effort !== null ? effort : undefined
     result = await runCall(
       llmCtx,
       {
         ...base,
-        ...retryEffort !== undefined ? { reasoningEffort: retryEffort } : {},
         ...maxTokens !== undefined ? { maxTokens } : {},
       },
       signal,
       remaining,
     )
-    record(`effort=${retryEffort ?? 'channel-default'} maxTokens=${maxTokens ?? 'none'}`, result)
+    record(`effort=channel-default maxTokens=${maxTokens ?? 'none'}`, result)
   }
 
-  const suggestion = sanitizeSuggestion(result.text)
+  const suggestion = sanitizeSuggestion(result.text, prompt)
   if (suggestion === '') {
     const diag = attempts.map((a) => `${a.label} textChars=${a.textChars} reasoningChars=${a.reasoningChars}`).join(' | ')
     const headline = attempts.some((a) => a.reasoningChars > 0)
@@ -520,7 +577,7 @@ async function rewritePrompt(
  * next message.
  */
 const POLISH_CORE_RULES = [
-  'You polish and expand a user\'s chat draft so it becomes a clear, complete message to a coding assistant.',
+  'You polish and expand a user\'s chat draft so it becomes a clear, complete message — whether addressed to a coding assistant or written for a human.',
   'Fix typos and grammar, complete vague or abbreviated wording, and reorganize sentences that are hard to follow.',
   'Preserve the user\'s intent, facts, and the language the draft is written in; never answer the draft, and never add a fact the draft does not contain. What MAY be added is decided by the layer that follows.',
   'Output the COMPLETE polished text — every sentence of the draft, rewritten or not; never abbreviate, summarize, or use ellipses ("…", "...") as placeholders.',
@@ -539,47 +596,112 @@ const POLISH_PASTE_RULE =
   'Pasted material — code, logs, stack traces, quotes, paths, URLs, IDs — stays exactly as pasted: same characters, same line breaks, same indentation. Rewrite only the user\'s own words around it and never retype, translate or reformat the paste.'
 
 /**
- * The router, and the only description of the three layers that ships.
- *
- * `auto` does not carry a rewrite style of its own: it places the draft on one
- * of the three layers and rewrites it that way. The thresholds are spelled out
- * because small models follow a numbered route far better than an abstract
- * principle — and because the everyday middle case (an ordinary task) used to
- * fall back to the conservative layer, which is why a short request stayed
- * short.
- *
- * Three changes came out of test rounds against a real model, each one leaving
- * the rule that fixed it:
- *
- *   - rule 1's "one-line spoken request" swallowed short drafts that do ask for
- *     work ("改完跑一下测试确认没问题" is one line, and its result has to be run),
- *     so the rules key on what the draft asks for rather than on its length;
- *   - the layer is chosen IN THE HEAD. A reply that names the layer pollutes the
- *     draft it was supposed to become, and the reply IS that draft;
- *   - a draft that fits two layers takes the HIGHER one. The same draft landed on
- *     standard and then expand on two consecutive calls, and the higher answer
- *     was the useful one both times.
+ * Step 1 classifier prompt: a sequential decision tree that picks the polish
+ * layer in one short call so Step 2 only sees the rules for that single layer.
  */
-const POLISH_DISPATCH = [
-  'FIRST, decide which layer this draft needs, IN YOUR HEAD ONLY and never in your reply: no layer name, no heading, no note about your choice. Judge by what the result must satisfy and not by how short the draft is: a one-line draft that asks for work is still a task. Then rewrite it as that kind of text, in its own language:',
-  '1. CONSERVATIVE — prose written for a human, a question, or a request that wants an answer rather than work: restructure only, add nothing. Never answer a question and never invent a fact the draft is missing.',
-  '2. STANDARD — an ordinary task, meaning an instruction with a concrete ask: restructure, and where it helps state the output form the result should take and where it should be placed. No robustness requirements.',
-  '3. EXPAND — a task carrying two or more concrete requirements, or one whose result must be run or verified, however short the draft is: the standard treatment, plus the general quality requirements any competent engineer would ask for.',
-  'When the draft fits two layers, take the HIGHER one. When it is still unclear which layer fits, take the CONSERVATIVE layer.',
+const POLISH_CLASSIFY_SYSTEM = [
+  'You classify a user\'s chat draft into exactly one polish layer using the sequential decision tree below. Stop at the first rule that matches:',
+  '1. Does the draft need no work/changes produced — i.e. prose written for a human, a genuine question asking for an answer/explanation/advice, or a read-only inquiry? (Polite work requests with a question mark like "能帮我改成 30 秒吗？" are tasks, NOT questions — skip to step 2.) -> CONSERVATIVE',
+  '2. Does the draft ask to write, modify, or fix code, scripts, or config where the result must be run/verified, or where two or more functional/logic constraints are required? -> EXPAND',
+  '3. Otherwise (any other concrete task: single small edit, UI/visual tweak, translation, summary, copywriting, formatting) -> STANDARD',
+  'If still unsure, choose CONSERVATIVE.',
+  'Examples:',
+  '- "今天上线延后了，接口还有点问题，明天再发" -> CONSERVATIVE',
+  '- "这个报错是什么意思？" -> CONSERVATIVE',
+  '- "能帮我把这个超时改成 30 秒吗？" -> STANDARD',
+  '- "帮我写个周报，包含本周进度和下周计划" -> STANDARD',
+  '- "把这个按钮改小一点，颜色换成蓝色" -> STANDARD',
+  '- "写个脚本解析 CSV，改完跑下测试" -> EXPAND',
+  '- "登录接口报 500 了帮我修一下" -> EXPAND',
+  'Reply with EXACTLY ONE word: CONSERVATIVE, STANDARD, or EXPAND. Nothing else.',
 ].join('\n')
 
 /**
- * The missing-information line, stacked on every request.
+ * Expose the Step 1 classifier system prompt for tests.
  *
- * The user's choice here was explicit: when the draft leaves something out,
- * do not guess a default — put one short line in the draft addressed to the
- * assistant, so IT asks instead of building on an invented assumption. The line
- * itself is scoped to the standard and expand layers: the conservative layer
- * adds nothing, so it has nothing to clarify, and the router may pick it during
- * the same call.
+ * @returns {string}
+ */
+export function polishClassifyPrompt() {
+  return POLISH_CLASSIFY_SYSTEM
+}
+
+/**
+ * Parse a classifier response into one of the three layers, or `null` when
+ * the output is empty or unparseable.
+ *
+ * @param {string} text
+ * @returns {'conservative' | 'standard' | 'expand' | null}
+ */
+function parseLayer(text) {
+  const match = String(text).match(/\b(CONSERVATIVE|STANDARD|EXPAND)\b/i)
+  return match ? match[1].toLowerCase() : null
+}
+
+/**
+ * Step 1 of the two-step polish pipeline: classify the draft into a single
+ * layer using the shared deadline and model capabilities. Transport/timeout
+ * failures propagate; an unparseable or empty reply falls back safely to
+ * `'conservative'`.
+ */
+async function classifyDraftLayer(llmCtx, { prompt, provider, model, capabilities, signal, deadline }) {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) throw failed('the polish timed out', 'timeout')
+  const classifyMaxTokens = capabilities.maxTokens !== undefined ? Math.min(32, capabilities.maxTokens) : 32
+  const result = await runCall(
+    llmCtx,
+    {
+      provider,
+      model,
+      system: POLISH_CLASSIFY_SYSTEM,
+      temperature: 0,
+      maxTokens: classifyMaxTokens,
+      ...(capabilities.offEffort !== undefined ? { reasoningEffort: capabilities.offEffort } : {}),
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: `<draft>\n${prompt}\n</draft>\n\nOutput only one word: CONSERVATIVE, STANDARD, or EXPAND.`,
+            },
+          ],
+        },
+      ],
+    },
+    signal,
+    remaining,
+  )
+  return parseLayer(result.text) ?? 'conservative'
+}
+
+/**
+ * Physically isolated per-layer polish instructions for Step 2.
+ */
+const POLISH_LAYER_RULES = {
+  conservative: [
+    'Layer: CONSERVATIVE. Restructure and clarify only — add nothing.',
+    'Keep the draft\'s original audience, person, and tone (never turn human-facing prose into an assistant command).',
+    'Never answer a question, never add requirements or acceptance criteria, and never invent a fact the draft is missing.',
+    'Example (calibration only): "今天上线延后了，接口还有点问题，明天再发" -> "今天的上线暂时延后，接口还有问题需要处理，改为明天发布。"',
+  ].join('\n'),
+  standard: [
+    'Layer: STANDARD. Restructure the task clearly; where it helps, state the expected output form (e.g. code, diff, list) without inventing file paths or locations.',
+    'Do NOT add robustness requirements (no edge cases, error handling, or tests).',
+    'Example (calibration only): "把这个按钮改小一点，颜色换成蓝色" -> "请将这个按钮的尺寸调小，并将颜色改为蓝色。"',
+  ].join('\n'),
+  expand: [
+    'Layer: EXPAND. Restructure the task clearly; where it helps, state the expected output form without inventing file paths or locations.',
+    'Add 2 to 3 concise, task-specific quality or acceptance criteria that a competent engineer would ask for — stay brief and never pad into a generic checklist.',
+    'Example (calibration only): "写个脚本解析 CSV，改完跑下测试" -> "请编写一个解析 CSV 的脚本，处理好空行与字段转义，并运行测试验证解析结果正确。"',
+  ].join('\n'),
+}
+
+/**
+ * The missing-information line, stacked only for `standard` and `expand`
+ * layers (physically omitted for `conservative`).
  */
 const POLISH_MISSING_INFO =
-  'When following the STANDARD or EXPAND layer and the draft lacks something the task cannot run without ("this error" with no error, no system, no file, no version): do not guess and do not invent it. End the draft with ONE short line addressed to the assistant, in the draft\'s language, asking it to confirm whatever is unclear before starting. No heading, no question to the user.'
+  'If the draft is a standalone task that lacks something it cannot run without ("this error" with no error, no system, no file, no version): do not guess and do not invent it. End the draft with ONE short line addressed to the assistant, in the draft\'s language, asking it to confirm whatever is unclear before starting. No heading, no question to the user. If the draft clearly refers to earlier conversation context ("刚才那个", "上面的文件", "that function", "here"), keep that reference as-is and do NOT add a confirmation line.'
 
 /**
  * The floor under the layers that may add requirements.
@@ -611,7 +733,7 @@ const POLISH_NO_ACTIONS = [
  * a verdict, and that engineering terms keep their meaning.
  */
 const POLISH_DEAI = [
-  'Strip AI-flavoured writing. Words to look at: 赋能, 至关重要, 深入探讨, 无缝, 闭环, 彰显, 体现, 奠定基础, 不仅…而且, 此外, 综上所述, 总而言之. Shapes that read as machine-written: a vague "not X, but Y"; three-item padding; dashes faking suspense; a sentence ending in praise; customer-service padding ("好问题!", "希望这对你有帮助"); "随着…的发展" openings; empty closing wishes.',
+  'Strip AI-flavoured writing. Words to look at — Chinese: 赋能, 至关重要, 深入探讨, 无缝, 闭环, 彰显, 体现, 奠定基础, 不仅…而且, 此外, 综上所述, 总而言之; English: delve, seamlessly, leverage, tapestry, comprehensive, it\'s worth noting, crucial, robust. Shapes that read as machine-written: a vague "not X, but Y"; three-item padding; dashes faking suspense; a sentence ending in praise; customer-service padding ("好问题!", "希望这对你有帮助", "Great question!"); "随着…的发展" openings; empty closing wishes.',
   'A hit does not mean delete: keep it when it carries real information or is a literal engineering term (闭环控制 is fine). When it does need to go, rewrite the whole sentence plainly — a synonym swap is not a rewrite.',
 ].join('\n')
 
@@ -619,21 +741,14 @@ const POLISH_DEAI = [
  * The pre-delivery checklist.
  *
  * Weak models cannot execute an abstract principle ("be faithful"), but they do
- * execute a short numbered check. Three assertions rather than five questions,
- * and the repair is scoped to what failed: a checklist that ends in "fix it
- * once" is an invitation to rewrite text that was already right, and this call
- * has no second reader to catch the damage.
- *
- * The label/preamble item and the filler item are gone from here. The output
- * contract and the de-AI block own those, and what is left is the one thing
- * neither of them can check: whether the draft's own content survived.
+ * execute a short numbered check. Three invariants rather than five questions,
+ * stated as generation-time constraints suited for non-thinking models.
  */
 const POLISH_SELF_CHECK = [
-  'Before you finish, compare the draft and your reply statement by statement and make sure all three hold:',
-  '1. Every fact, number, name, path, version, condition and negation in the draft is still in the reply, unchanged.',
-  '2. Nothing in the reply is absent from the draft, apart from wording the layer allows you to add.',
-  '3. Every pasted block is identical, character by character.',
-  'Fix only the parts that fail one of these three. Change nothing else.',
+  'While writing your reply, strictly enforce all three invariants — do not violate them:',
+  '1. Every fact, number, name, path, version, condition and negation in the draft survives unchanged.',
+  '2. Nothing in the reply is absent from the draft, apart from wording the chosen layer explicitly allows.',
+  '3. Every pasted block and placeholder stays identical, character by character.',
 ].join('\n')
 
 /**
@@ -669,19 +784,17 @@ const POLISH_OUTPUT_CONTRACT = [
  * @param {boolean} [attachments] - whether the draft carries attachments.
  * @returns {{ id: string, text: string }[]} the blocks, in order.
  */
-export function polishBlocks(attachments = false) {
+export function polishBlocks(attachments = false, layer = 'standard') {
+  const resolvedLayer = Object.hasOwn(POLISH_LAYER_RULES, layer) ? layer : 'conservative'
   const blocks = [
     { id: 'core', text: POLISH_CORE_RULES },
     { id: 'paste', text: POLISH_PASTE_RULE },
-    { id: 'router', text: POLISH_DISPATCH },
+    { id: 'layer', text: POLISH_LAYER_RULES[resolvedLayer] },
   ]
-  // The missing-information line cannot be scoped to a layer up front — the
-  // router picks one during this call — so the block names the layers it
-  // belongs to and a draft that lands on the conservative layer ignores it. An
-  // attachment may already hold the missing information, and telling the
-  // assistant "ask me" next to a screenshot that answers it would be wrong.
-  if (attachments !== true) blocks.push({ id: 'missing', text: POLISH_MISSING_INFO })
-  blocks.push({ id: 'no-actions', text: POLISH_NO_ACTIONS })
+  if (resolvedLayer !== 'conservative') {
+    if (attachments !== true) blocks.push({ id: 'missing', text: POLISH_MISSING_INFO })
+    blocks.push({ id: 'no-actions', text: POLISH_NO_ACTIONS })
+  }
   blocks.push({ id: 'deai', text: POLISH_DEAI })
   blocks.push({ id: 'self-check', text: POLISH_SELF_CHECK })
   blocks.push({ id: 'contract', text: POLISH_OUTPUT_CONTRACT })
@@ -692,10 +805,11 @@ export function polishBlocks(attachments = false) {
  * Compose the polish system prompt.
  *
  * @param {boolean} [attachments] - whether the draft carries attachments.
+ * @param {'conservative' | 'standard' | 'expand'} [layer] - the classified polish layer.
  * @returns {string} the system prompt to send.
  */
-function polishSystemPrompt(attachments = false) {
-  return polishBlocks(attachments).map((block) => block.text).join('\n\n')
+function polishSystemPrompt(attachments = false, layer = 'standard') {
+  return polishBlocks(attachments, layer).map((block) => block.text).join('\n\n')
 }
 
 /**
@@ -756,6 +870,63 @@ function readPolishRequest(request) {
     })
 }
 
+const ZH_PREAMBLE =
+  /^(?:好的[，,。！!]?\s*)?(?:以下|这|下面)是(?:为你|为您|给您|给你)?(?:润色|改写|优化|修改)(?:后|完成)?的(?:版本|内容|草稿|文本|结果)?\s*[:：]/
+const EN_PREAMBLE =
+  /^(?:(?:sure|certainly|of course)[,!.]?\s*)?(?:here(?:'s| is)\s+(?:the\s+|your\s+)?(?:polished|rewritten|revised|improved)[^:\n]{0,30})\s*[:：]/i
+const ZH_CLOSING_OFFER =
+  /(^|\n)\s*(如果|若|需要|要不要|要不要我|希望|如需|告诉我)[^\n]{0,20}(再|进一步|继续|调整|修改|改)\S{0,6}(吗|么|？|\?)[？?]?\s*$/
+const EN_CLOSING_OFFER =
+  /(^|\n)\s*(?:(?:please\s+)?let me know if you(?:'d| would| want| need)|would you like me to|do you want me to|feel free to (?:let me know|ask) if|hope this helps)[^\n]{0,100}[.!?]?\s*$/i
+
+/**
+ * Strip an unambiguous standalone chat preamble line or trailing closing-offer
+ * line when the original draft did not already contain one, so a good polish
+ * is not discarded just for one line of conversational padding.
+ *
+ * @param {string} original
+ * @param {string} polished
+ * @returns {string}
+ */
+function stripChatWrapper(original, polished) {
+  const orig = original.trim()
+  let out = polished.trim()
+  if (out === '') return out
+
+  const lines = out.split('\n')
+  if (lines.length > 1) {
+    const firstLine = lines[0].trim()
+    const zhMatch = ZH_PREAMBLE.exec(firstLine)
+    const enMatch = EN_PREAMBLE.exec(firstLine)
+    const isStandaloneZh =
+      zhMatch !== null && zhMatch[0].length === firstLine.length && !ZH_PREAMBLE.test(orig)
+    const isStandaloneEn =
+      enMatch !== null && enMatch[0].length === firstLine.length && !EN_PREAMBLE.test(orig)
+    if (isStandaloneZh || isStandaloneEn) {
+      const rest = lines.slice(1).join('\n').trim()
+      if (rest !== '') out = rest
+    }
+  }
+
+  const remainingLines = out.split('\n')
+  const nonEmptyIndices = []
+  for (let i = 0; i < remainingLines.length; i += 1) {
+    if (remainingLines[i].trim() !== '') nonEmptyIndices.push(i)
+  }
+  if (nonEmptyIndices.length >= 2) {
+    const lastIdx = nonEmptyIndices[nonEmptyIndices.length - 1]
+    const lastLine = remainingLines[lastIdx].trim()
+    const isZhOffer = ZH_CLOSING_OFFER.test(lastLine) && !ZH_CLOSING_OFFER.test(orig)
+    const isEnOffer = EN_CLOSING_OFFER.test(lastLine) && !EN_CLOSING_OFFER.test(orig)
+    if (isZhOffer || isEnOffer) {
+      const rest = remainingLines.slice(0, lastIdx).join('\n').trim()
+      if (rest !== '') out = rest
+    }
+  }
+
+  return out.trim()
+}
+
 /**
  * Detect the chat-reply failure mode in a polish result.
  *
@@ -775,6 +946,7 @@ function readPolishRequest(request) {
  * @returns {string | null} why the result was rejected, or null to accept it
  */
 function polishChatWrapper(original, polished) {
+  const orig = original.trim()
   const out = polished.trim()
   if (out === '') return null
   const head = out.slice(0, 40)
@@ -784,10 +956,17 @@ function polishChatWrapper(original, polished) {
   // item ("v2: change the timeout") keeps its label legitimately, and rejecting
   // that would fail the polish over the one thing the user wanted preserved.
   const label = /^\*{0,2}(润色|改写|修改|polish(ed)?|version|v\d)\s*\d*\s*(版|version)?\s*\*{0,2}\s*[:：]/i
-  const draftedLabel = label.exec(original.trim().slice(0, 40))
+  const draftedLabel = label.exec(orig.slice(0, 40))
   const resultLabel = label.exec(head)
   if (resultLabel !== null && resultLabel[0] !== draftedLabel?.[0]) {
     return 'result opens with a version label instead of the polished text'
+  }
+
+  if (
+    (ZH_PREAMBLE.test(out) && !ZH_PREAMBLE.test(orig)) ||
+    (EN_PREAMBLE.test(out) && !EN_PREAMBLE.test(orig))
+  ) {
+    return 'result opens with a chat preamble instead of the polished text'
   }
 
   // Structure the draft never had: every line either a blockquote or a rule.
@@ -797,12 +976,10 @@ function polishChatWrapper(original, polished) {
   if (shell && !hadShell) return 'result is wrapped in markdown blockquotes the draft never had'
 
   // A closing offer to continue the conversation.
-  if (/(\n|^)\s*(如果|若|需要|要不要|要不要我|希望|如需|告诉我)[^\n]{0,20}(再|进一步|继续|调整|修改|改)\S{0,6}(吗|么|？|\?)[？?]?\s*$/.test(out)) {
+  if (ZH_CLOSING_OFFER.test(out) && !ZH_CLOSING_OFFER.test(orig)) {
     return 'result ends with an offer to keep adjusting instead of the polished text'
   }
-  const enClosingOffer =
-    /(^|\n)\s*(?:(?:please\s+)?let me know if you(?:'d| would| want| need)|would you like me to|do you want me to|feel free to (?:let me know|ask) if|hope this helps)[^\n]{0,100}[.!?]?\s*$/i
-  if (enClosingOffer.test(out) && !enClosingOffer.test(original.trim())) {
+  if (EN_CLOSING_OFFER.test(out) && !EN_CLOSING_OFFER.test(orig)) {
     return 'result ends with an offer to keep adjusting instead of the polished text'
   }
   return null
@@ -823,11 +1000,9 @@ async function polishDraft(
   signal = null,
 ) {
   // A pinned polish model outranks EVERYTHING the request says: the session's
-  // model and effort id are ignored, and the pinned model always runs at 自动
-  // (no effort id at all). A route no longer registered fails loudly — never a
+  // model is ignored. A route no longer registered fails loudly — never a
   // silent fallback to some other model.
   let picked = selection ?? llmCtx.agentDefaultModel.currentSelection()
-  let forceAuto = false
   if (polishModel !== null) {
     if (!(await isModelListed(llmCtx, polishModel.provider, polishModel.model))) {
       throw failed(
@@ -836,7 +1011,6 @@ async function polishDraft(
       )
     }
     picked = polishModel
-    forceAuto = true
   }
   const provider = picked?.provider
   const model = picked?.model
@@ -844,37 +1018,52 @@ async function polishDraft(
     throw failed('no model is selected in this profile', 'unavailable')
   }
 
-  // Effort semantics mirror the rewrite: an explicit 思考档位 the projection
-  // reported replaces the automatic hint entirely; its absence keeps the
-  // 自动 behaviour (ask for "off" when the model offers that switch). A level
-  // the model does not actually offer would fail opaquely inside the adapter,
-  // so it is dropped to 自动 instead of failing the whole polish.
+  // Always turn off thinking when the model offers a no-thinking switch.
   const capabilities = await resolveModelCapabilities(llmCtx, provider, model)
-  const effort =
-    !forceAuto && selection?.effort && capabilities.efforts.includes(selection.effort)
-      ? selection.effort
-      : null
+  const { text: masked, blocks } = extractFencedBlocks(text)
+  const deadline = Date.now() + timeoutMs
+  const layer = await classifyDraftLayer(llmCtx, {
+    prompt: masked,
+    provider,
+    model,
+    capabilities,
+    signal,
+    deadline,
+  })
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) throw failed('the polish timed out', 'timeout')
+
+  const baseInstruction =
+    'Polish this draft inside <draft> so it reads as one clear, complete message; keep my intent and language. Output only the polished text without <draft> tags.'
+  const instruction =
+    blocks.length > 0
+      ? `${baseInstruction} Keep every placeholder like ${blocks[0].token} verbatim and in place; do not alter, remove, or invent placeholders.`
+      : baseInstruction
+
   const suggestion = await rewritePrompt(llmCtx, {
-    prompt: text,
-    instruction: 'Polish this draft so it reads as one clear, complete message; keep my intent and language.',
+    prompt: masked,
+    instruction,
     override: { provider, model },
-    effort,
-    forceAuto,
     signal,
     capabilities,
-    timeoutMs,
-    system: polishSystemPrompt(attachments === true),
+    timeoutMs: remaining,
+    system: polishSystemPrompt(attachments === true, layer),
     maxChars: MAX_RESULT_CHARS,
   })
+  const restored = restoreFencedBlocks(suggestion, blocks)
+  if (characterCount(restored) > MAX_RESULT_CHARS) {
+    throw failed(`the polished draft exceeds ${MAX_RESULT_CHARS} characters`, 'model-output')
+  }
+  const cleaned = stripChatWrapper(text, restored)
   // The wrapper check is the code-level net under the system prompt: a model
   // that answered the room instead of doing the job must not reach the user's
   // draft. Report it as the client-side "模型这次没有给出可用的正文" class —
   // the notice names the way out (retry, or switch models) either way.
-  const wrapper = polishChatWrapper(text, suggestion)
+  const wrapper = polishChatWrapper(text, cleaned)
   if (wrapper !== null) {
     throw failed(`the model replied about the draft instead of polishing it: ${wrapper}`, 'model-output')
   }
-  return suggestion
+  return cleaned
 }
 
 /**

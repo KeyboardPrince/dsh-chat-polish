@@ -10,11 +10,11 @@
 
 A DeepSeek Harness plugin: **a sparkle button in the chat composer**. One click rewrites the draft you typed into a clear, complete message and puts it back in the box.
 
-No menu and no settings by default — the model decides which layer the draft needs inside that same call. There is exactly one optional setting, on the plugin's detail page: the polish model. Leave it alone and nothing changes.
+No menu and no settings by default — one click first classifies the draft with a fast decision tree and then polishes it with that single layer's dedicated prompt. There is exactly one optional setting, on the plugin's detail page: the polish model. Leave it alone and nothing changes.
 
 ## What it does
 
-- **It picks the layer itself.** One click sends the draft; the model first decides what it is — a question, prose written for a human, or a task — and rewrites it that way. The test is what the result must satisfy, not how short the draft is: a question, or a request that wants an answer rather than work, gets the **conservative** treatment; an ordinary task gets the **standard** one; a task with two or more concrete requirements, or one whose result must be run or verified, gets the **expanded** one.
+- **It picks the layer itself.** One click runs two short calls under a shared timeout (both with thinking turned off when supported): first a quick decision-tree classification, then a single-layer rewrite so rules from other layers never bleed in. The test is what the result must satisfy, not how short the draft is: prose for a human, a question, or a read-only inquiry gets **conservative**; an ordinary task (including polite work requests, copywriting, or visual tweaks) gets **standard**; a dev task with two or more functional/logic requirements, or one whose result must be run or verified, gets **expanded**.
   - **Conservative** restructures only: it completes references and fixes grammar, and adds no requirements, facts or sentences.
   - **Standard** does the same and may also state the output form — what the result should look like and where it goes — but adds no robustness requirements: no edge cases, no error handling, no verification.
   - **Expanded** may add the quality requirements any competent engineer would ask for, meaning requirements and acceptance criteria. It will not add a step that acts on data or a running system: expiring logs, clearing rows, overwriting files, changing live settings.
@@ -32,8 +32,8 @@ No menu and no settings by default — the model decides which layer the draft n
 - If you edit the draft while the call is in flight, the result lands as a notice instead of overwriting it.
 - Drafts over 8000 characters are refused with a notice.
 - A failure surfaces as an error notice and leaves the draft untouched.
-- The model and its reasoning effort follow the session's model selector; when the client reports nothing, the profile default is used.
-- The polish model is **one global setting**, exposed only on the plugin's detail page (the DSH settings form does not carry it). It defaults to **Follow the conversation model (default)**, which behaves exactly like the line above; pick a dedicated model and the polish uses only that one, always at 自动. A new pick takes effect once you press **Save**.
+- The model follows the session's model selector; when the client reports nothing, the profile default is used. Reasoning effort always turns thinking off when the model offers an off switch (falling back to the model's default otherwise), instead of inheriting a high thinking effort from the conversation.
+- The polish model is **one global setting**, exposed only on the plugin's detail page (the DSH settings form does not carry it). It defaults to **Follow the conversation model (default)**, which behaves exactly like the line above; pick a dedicated model and the polish uses only that one, likewise turning thinking off when supported. A new pick takes effect once you press **Save**.
 - If the dedicated model has been removed from the profile, a polish fails with an error and leaves the draft untouched instead of quietly falling back; pick another model and save to recover.
 
 ## Install

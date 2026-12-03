@@ -5,8 +5,9 @@ Guidance for AI agents working in this repository.
 ## What this repo is
 
 `dsh-chat-polish`, a DeepSeek Harness bundle. It adds an **AI 润色** seat
-to the chat composer: one click rewrites the draft in place, and the model picks
-the layer that rewrite needs. It was split out of `dsh-prompt-editor`, which
+to the chat composer: one click classifies the draft's layer via a fast
+decision-tree call and then rewrites the draft in place using that single
+layer's isolated prompt. It was split out of `dsh-prompt-editor`, which
 used to carry both this feature and the global-prompt editor.
 
 - `index.js` — Host half: the polish route (`.polish`), the polish rule sets and
@@ -47,14 +48,11 @@ before "fixing" any of them:
 - **The result cap and the draft cap are the same number.** `MAX_POLISH_CHARS`
   bounds what the button sends and what the route will hand back, so a polish
   that legitimately expanded is not rejected by a smaller limit hiding behind it.
-- **思考档位 ids belong to the model, never to a list here.** The route asks for
-  the level the Client reported only after confirming the picked model reports
-  it, and falls back to 自动 instead of failing; a level the model does not offer
-  would otherwise fail opaquely inside the adapter.
-- **A dedicated polish model always runs at 自动.** When `polishModel` names a
-  model, the level the Client reported is not asked for; the route resolves 自动
-  for that model instead, so a model switch cannot carry a stale effort id into
-  the call.
+- **思考档位 ids belong to the model, never to a list here.** Polish always
+  requests the model's own no-thinking switch (`off` / `none` / `disabled`, as
+  declared by `resolveModelInfo`) when available and falls back to the model's
+  default otherwise; it never forwards the session's thinking effort, so polish
+  stays fast and cannot carry a stale or unsupported effort id into the call.
 - **The polish system prompt is the contract.** Every rule the result must obey
   lives in the stacked blocks, and `polishChatWrapper` is the code-level net
   under them for the chat-reply failure mode. Adding a rule means adding it to a

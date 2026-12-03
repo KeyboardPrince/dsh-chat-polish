@@ -25,7 +25,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { apply, Config, inject, polishBlocks } from '../index.js'
+import { apply, Config, inject, polishBlocks, polishClassifyPrompt } from '../index.js'
 
 const MAX_CHARS = 8000
 const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
@@ -160,6 +160,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 function fakeModel({
   chunks = [{ type: 'text-delta', index: 0, text: '帮我看看这个报错' }],
   chunksQueue = null,
+  classifyText = 'STANDARD',
+  classifyChunks = null,
   throws = null,
   hangAfterFirstChunk = false,
   selection = { provider: 'p', model: 'm' },
@@ -171,6 +173,8 @@ function fakeModel({
   catalogThrowsProvider = null,
 } = {}) {
   const calls = []
+  const classifyCalls = () => calls.filter((c) => c.system === polishClassifyPrompt())
+  const polishCalls = () => calls.filter((c) => c.system !== polishClassifyPrompt())
   const stats = { resolveInfoCalls: 0 }
   const providers = [
     { id: 'p', name: 'Provider P' },
@@ -185,21 +189,26 @@ function fakeModel({
   }
   return {
     calls,
+    classifyCalls,
+    polishCalls,
     stats,
     llm: {
       stream(options) {
         calls.push(options)
-        const set =
-          chunksQueue === null
+        const isClassify = options.system === polishClassifyPrompt()
+        const polishIndex = polishCalls().length - 1
+        const set = isClassify
+          ? (classifyChunks ?? [{ type: 'text-delta', index: 0, text: classifyText }])
+          : chunksQueue === null
             ? chunks
-            : chunksQueue[Math.min(calls.length - 1, chunksQueue.length - 1)]
+            : chunksQueue[Math.min(polishIndex, chunksQueue.length - 1)]
         return (async function* () {
           if (throws) throw throws
           let index = 0
           for (const chunk of set) {
             yield chunk
             index += 1
-            if (hangAfterFirstChunk && index === 1) {
+            if (hangAfterFirstChunk && !isClassify && index === 1) {
               await new Promise((_, reject) => {
                 options.signal?.addEventListener('abort', () =>
                   reject(new Error('the walkaway killed the call')),
@@ -254,21 +263,21 @@ describe('polish route', () => {
     const app = await boot({ model })
     const { status, body } = await postPolish(app.polishRoute(), {
       text: '这个报错啥意思',
-      selection: { provider: 'q', model: 'zoom', effort: 'off' },
+      selection: { provider: 'q', model: 'zoom', effort: 'on' },
     })
     assert.equal(status, 200)
     assert.equal(body.ok, true)
     assert.equal(body.text, '这个报错是什么意思?')
     // The session's own pick wins over the profile default...
-    assert.equal(model.calls[0].provider, 'q')
-    assert.equal(model.calls[0].model, 'zoom')
-    // ...and its own effort id is asked for verbatim.
-    assert.equal(model.calls[0].reasoningEffort, 'off')
+    assert.equal(model.polishCalls()[0].provider, 'q')
+    assert.equal(model.polishCalls()[0].model, 'zoom')
+    // ...while thinking is turned off regardless of the session's effort.
+    assert.equal(model.polishCalls()[0].reasoningEffort, 'off')
     // The polish instruction rides the user message; the system prompt is the
     // polish rule set, not some other task's.
-    assert.match(model.calls[0].system, /polish and expand/i)
-    const user = model.calls[0].messages[0].content.map((block) => block.text).join('')
-    assert.match(user, /这个报错啥意思/)
+    assert.match(model.polishCalls()[0].system, /polish and expand/i)
+    const user = model.polishCalls()[0].messages[0].content.map((block) => block.text).join('')
+    assert.match(user, /<draft>\n这个报错啥意思\n<\/draft>/)
     // The draft is the first thing the model reads and the output directive is
     // the last: a replacement call is decided by the end of its context.
     assert.ok(
@@ -283,7 +292,7 @@ describe('polish route', () => {
     const model = fakeModel()
     const app = await boot({ model })
     await postPolish(app.polishRoute(), { text: '帮我看看这个' })
-    const content = model.calls[0].messages[0].content
+    const content = model.polishCalls()[0].messages[0].content
     assert.ok(Array.isArray(content), 'pi-ai adapters call content.some and need an array of blocks')
     assert.ok(
       content.every((block) => block && block.type === 'text' && typeof block.text === 'string'),
@@ -297,8 +306,8 @@ describe('polish route', () => {
     const model = fakeModel()
     const app = await boot({ model })
     await postPolish(app.polishRoute(), { text: '帮我看看这个' })
-    assert.equal(model.calls[0].provider, 'p')
-    assert.equal(model.calls[0].model, 'm')
+    assert.equal(model.polishCalls()[0].provider, 'p')
+    assert.equal(model.polishCalls()[0].model, 'm')
     app.teardown()
   })
 
@@ -306,7 +315,7 @@ describe('polish route', () => {
     const model = fakeModel()
     const app = await boot({ model })
     await postPolish(app.polishRoute(), { text: '帮我看看这个' })
-    assert.equal(model.calls[0].reasoningEffort, 'off')
+    assert.equal(model.polishCalls()[0].reasoningEffort, 'off')
     app.teardown()
   })
 
@@ -321,33 +330,45 @@ describe('polish route', () => {
     })
     assert.equal(status, 200)
     // No explicit switch was sent, and the channel offers none to ask for.
-    assert.equal(model.calls[0].reasoningEffort, undefined)
+    assert.equal(model.polishCalls()[0].reasoningEffort, undefined)
     app.teardown()
   })
 
   // The composition is pinned STRUCTURALLY — which blocks, in what order — so
   // rewriting a rule cannot break it and a block that goes missing cannot pass
   // it.
-  it('stacks the blocks the prompt is made of, in order', () => {
+  it('stacks the blocks the prompt is made of, in order, per layer', () => {
     assert.deepEqual(
-      polishBlocks(false).map((block) => block.id),
-      ['core', 'paste', 'router', 'missing', 'no-actions', 'deai', 'self-check', 'contract'],
+      polishBlocks(false, 'conservative').map((block) => block.id),
+      ['core', 'paste', 'layer', 'deai', 'self-check', 'contract'],
     )
     assert.deepEqual(
-      polishBlocks(true).map((block) => block.id),
-      ['core', 'paste', 'router', 'no-actions', 'deai', 'self-check', 'contract'],
+      polishBlocks(true, 'conservative').map((block) => block.id),
+      ['core', 'paste', 'layer', 'deai', 'self-check', 'contract'],
+    )
+    assert.deepEqual(
+      polishBlocks(false, 'standard').map((block) => block.id),
+      ['core', 'paste', 'layer', 'missing', 'no-actions', 'deai', 'self-check', 'contract'],
+    )
+    assert.deepEqual(
+      polishBlocks(false, 'expand').map((block) => block.id),
+      ['core', 'paste', 'layer', 'missing', 'no-actions', 'deai', 'self-check', 'contract'],
+    )
+    assert.deepEqual(
+      polishBlocks(true, 'standard').map((block) => block.id),
+      ['core', 'paste', 'layer', 'no-actions', 'deai', 'self-check', 'contract'],
       'an attachment may already answer the clarifying line, so that block is dropped',
     )
   })
 
   it('sends exactly those blocks, in that order', async () => {
-    const model = fakeModel()
+    const model = fakeModel({ classifyText: 'EXPAND' })
     const app = await boot({ model })
     await postPolish(app.polishRoute(), { text: '写个脚本' })
     assert.equal(
-      model.calls[0].system,
-      polishBlocks(false).map((block) => block.text).join('\n\n'),
-      'the system prompt is the stacked blocks and nothing else',
+      model.polishCalls()[0].system,
+      polishBlocks(false, 'expand').map((block) => block.text).join('\n\n'),
+      'the system prompt is the stacked blocks for the classified layer and nothing else',
     )
     app.teardown()
   })
@@ -355,34 +376,88 @@ describe('polish route', () => {
   // What each block has to SAY, one group per block, so a reworded rule fails
   // in the test that names it rather than somewhere it merely happens to sit.
   it('keeps each block saying the thing the prompt depends on', () => {
-    const byId = Object.fromEntries(polishBlocks(false).map((block) => [block.id, block.text]))
-    assert.match(byId.router, /FIRST, decide which layer/)
-    assert.match(byId.router, /two or more concrete requirements/)
-    assert.match(byId.router, /unclear which layer/)
-    assert.match(byId.router, /not by how short the draft is/)
-    assert.match(byId.router, /however short the draft is/)
-    assert.match(byId.router, /wants an answer rather than work/)
-    assert.match(byId.router, /IN YOUR HEAD ONLY and never in your reply/)
-    assert.match(byId.router, /fits two layers, take the HIGHER one/)
-    assert.match(byId.router, /no layer name, no heading, no note about your choice/)
-    assert.match(byId['no-actions'], /Adding a REQUIREMENT is your job; adding an ACTION is not/)
-    assert.match(byId['no-actions'], /deleting or expiring logs/)
-    assert.match(byId.missing, /confirm whatever is unclear/)
-    assert.match(byId['self-check'], /compare the draft and your reply statement by statement/)
-    assert.match(byId['self-check'], /Fix only the parts that fail one of these three/)
-    assert.match(byId.contract, /YOUR REPLY IS THE NEW DRAFT/)
+    const classify = polishClassifyPrompt()
+    assert.match(classify, /sequential decision tree/)
+    assert.match(classify, /Polite work requests with a question mark/)
+    assert.match(classify, /-> EXPAND/)
+    assert.match(classify, /If still unsure, choose CONSERVATIVE/)
+
+    const conservative = Object.fromEntries(polishBlocks(false, 'conservative').map((b) => [b.id, b.text]))
+    assert.match(conservative.layer, /Layer: CONSERVATIVE/)
+    assert.match(conservative.layer, /original audience, person, and tone/)
+    assert.equal(conservative.missing, undefined)
+    assert.equal(conservative['no-actions'], undefined)
+
+    const standard = Object.fromEntries(polishBlocks(false, 'standard').map((b) => [b.id, b.text]))
+    assert.match(standard.layer, /Layer: STANDARD/)
+    assert.match(standard.layer, /without inventing file paths or locations/)
+    assert.match(standard['no-actions'], /Adding a REQUIREMENT is your job; adding an ACTION is not/)
+    assert.match(standard['no-actions'], /deleting or expiring logs/)
+    assert.match(standard.missing, /confirm whatever is unclear/)
+    assert.match(standard.missing, /earlier conversation context/)
+    assert.match(standard.deai, /delve, seamlessly, leverage/)
+    assert.match(standard['self-check'], /strictly enforce all three invariants/)
+    assert.match(standard['self-check'], /Every pasted block and placeholder stays identical/)
+    assert.match(standard.contract, /YOUR REPLY IS THE NEW DRAFT/)
+
+    const expand = Object.fromEntries(polishBlocks(false, 'expand').map((b) => [b.id, b.text]))
+    assert.match(expand.layer, /Layer: EXPAND/)
+    assert.match(expand.layer, /2 to 3 concise, task-specific/)
   })
 
   it('leaves the clarifying block out when the draft carries attachments', async () => {
-    const model = fakeModel()
+    const model = fakeModel({ classifyText: 'STANDARD' })
     const app = await boot({ model })
     await postPolish(app.polishRoute(), { text: '看看这个', attachments: true })
-    const missing = polishBlocks(false).find((block) => block.id === 'missing').text
+    const missing = polishBlocks(false, 'standard').find((block) => block.id === 'missing').text
     assert.ok(
-      !model.calls[0].system.includes(missing),
+      !model.polishCalls()[0].system.includes(missing),
       'an attachment may already answer the question this block would ask',
     )
-    assert.match(model.calls[0].system, /FIRST, decide which layer/)
+    assert.match(model.polishCalls()[0].system, /Layer: STANDARD/)
+    app.teardown()
+  })
+
+  it('routes Step 1 classification into isolated Step 2 prompts and falls back to conservative on unparseable output', async () => {
+    for (const [raw, expectedLayer, marker] of [
+      ['CONSERVATIVE', 'conservative', /Layer: CONSERVATIVE/],
+      ['STANDARD', 'standard', /Layer: STANDARD/],
+      ['EXPAND', 'expand', /Layer: EXPAND/],
+      ['not sure maybe something else', 'conservative', /Layer: CONSERVATIVE/],
+      ['', 'conservative', /Layer: CONSERVATIVE/],
+    ]) {
+      const model = fakeModel({ classifyText: raw })
+      const app = await boot({ model })
+      const { status } = await postPolish(app.polishRoute(), { text: '帮我看看这个' })
+      assert.equal(status, 200)
+      assert.equal(model.classifyCalls().length, 1)
+      assert.equal(model.polishCalls().length, 1)
+      assert.match(model.polishCalls()[0].system, marker)
+      assert.equal(
+        model.polishCalls()[0].system,
+        polishBlocks(false, expectedLayer).map((b) => b.text).join('\n\n'),
+      )
+      app.teardown()
+    }
+  })
+
+  it('sends masked placeholders, temperature 0, maxTokens 32, and off effort to the Step 1 classifier', async () => {
+    const codeBlock = '```js\nconsole.log(1)\n```'
+    const model = fakeModel({
+      classifyText: 'EXPAND',
+      chunks: [{ type: 'text-delta', index: 0, text: '请帮我检查：\n[[DSH_PASTE_0]]' }],
+    })
+    const app = await boot({ model })
+    const { status, body } = await postPolish(app.polishRoute(), { text: `看下：\n${codeBlock}` })
+    assert.equal(status, 200)
+    assert.equal(body.text, `请帮我检查：\n${codeBlock}`)
+    const classifyCall = model.classifyCalls()[0]
+    assert.equal(classifyCall.temperature, 0)
+    assert.equal(classifyCall.maxTokens, 32)
+    assert.equal(classifyCall.reasoningEffort, 'off')
+    const classifyUser = classifyCall.messages[0].content.map((b) => b.text).join('')
+    assert.ok(!classifyUser.includes('console.log(1)'), 'classifier must see masked placeholders, not raw code')
+    assert.ok(classifyUser.includes('[[DSH_PASTE_0]]'))
     app.teardown()
   })
 
@@ -467,7 +542,7 @@ describe('polish route', () => {
     assert.equal(status, 502)
     assert.equal(body.code, 'model-output')
     assert.match(body.message, /only reasoning and no polished text/)
-    assert.equal(model.calls.length, 2, 'the empty-output fallback runs once')
+    assert.equal(model.polishCalls().length, 2, 'the empty-output fallback runs once')
     app.teardown()
   })
 
@@ -482,24 +557,27 @@ describe('polish route', () => {
     const { status, body } = await postPolish(app.polishRoute(), { text: '帮我看看' })
     assert.equal(status, 200)
     assert.equal(body.text, '一个清晰的请求')
-    assert.equal(model.calls[0].reasoningEffort, 'off')
-    assert.equal(model.calls[1].reasoningEffort, undefined)
-    assert.equal(model.calls[1].maxTokens, 32768, 'the fallback caps the output itself')
+    assert.equal(model.polishCalls()[0].reasoningEffort, 'off')
+    assert.equal(model.polishCalls()[1].reasoningEffort, undefined)
+    assert.equal(model.polishCalls()[1].maxTokens, 32768, 'the fallback caps the output itself')
     app.teardown()
   })
 
-  it('keeps an explicit effort across the empty-output fallback retry', async () => {
+  it('ignores the session effort and turns thinking off when advertised, retrying without it on empty output', async () => {
     const model = fakeModel({
       chunksQueue: [[], [{ type: 'text-delta', index: 0, text: '好了' }]],
-      modelInfo: { defaultMaxTokens: 100000, reasoning: { efforts: [{ id: 'light' }] } },
+      modelInfo: { defaultMaxTokens: 100000, reasoning: { efforts: [{ id: 'light' }, { id: 'none' }] } },
     })
     const app = await boot({ model })
-    await postPolish(app.polishRoute(), {
+    const { status, body } = await postPolish(app.polishRoute(), {
       text: '帮我看看',
       selection: { provider: 'p', model: 'm', effort: 'light' },
     })
-    assert.equal(model.calls[0].reasoningEffort, 'light')
-    assert.equal(model.calls[1].reasoningEffort, 'light')
+    assert.equal(status, 200)
+    assert.equal(body.text, '好了')
+    assert.equal(model.polishCalls()[0].reasoningEffort, 'none')
+    assert.equal(model.polishCalls()[1].reasoningEffort, undefined)
+    assert.equal(model.polishCalls()[1].maxTokens, 32768)
     app.teardown()
   })
 
@@ -593,18 +671,29 @@ describe('polish route', () => {
     app.teardown()
   })
 
-  it('rejects a closing offer to keep adjusting', async () => {
-    const model = fakeModel({
+  it('strips a standalone closing offer to keep adjusting, and preserves it when the original draft had one', async () => {
+    const chatty = fakeModel({
       chunks: [{ type: 'text-delta', index: 0, text: '这个报错是什么意思?\n需要我再调整吗？' }],
     })
-    const app = await boot({ model })
-    const { status, body } = await postPolish(app.polishRoute(), { text: '这个报错啥意思' })
-    assert.equal(status, 502)
-    assert.match(body.message, /offer to keep adjusting/)
-    app.teardown()
+    const app1 = await boot({ model: chatty })
+    const stripped = await postPolish(app1.polishRoute(), { text: '这个报错啥意思' })
+    assert.equal(stripped.status, 200)
+    assert.equal(stripped.body.text, '这个报错是什么意思?')
+    app1.teardown()
+
+    const faithful = fakeModel({
+      chunks: [{ type: 'text-delta', index: 0, text: '请帮忙看一下配置。\n如需进一步调整请告诉我？' }],
+    })
+    const app2 = await boot({ model: faithful })
+    const preserved = await postPolish(app2.polishRoute(), {
+      text: '帮忙看下配置\n如需进一步调整请告诉我？',
+    })
+    assert.equal(preserved.status, 200)
+    assert.equal(preserved.body.text, '请帮忙看一下配置。\n如需进一步调整请告诉我？')
+    app2.teardown()
   })
 
-  it('rejects an English closing offer unless the original draft ended with one', async () => {
+  it('strips a standalone English closing offer unless the original draft ended with one', async () => {
     const chatty = fakeModel({
       chunks: [
         {
@@ -615,9 +704,9 @@ describe('polish route', () => {
       ],
     })
     const app1 = await boot({ model: chatty })
-    const rejected = await postPolish(app1.polishRoute(), { text: 'explain this error' })
-    assert.equal(rejected.status, 502)
-    assert.match(rejected.body.message, /offer to keep adjusting/)
+    const stripped = await postPolish(app1.polishRoute(), { text: 'explain this error' })
+    assert.equal(stripped.status, 200)
+    assert.equal(stripped.body.text, 'Please explain this error.')
     app1.teardown()
 
     const faithful = fakeModel({
@@ -634,8 +723,146 @@ describe('polish route', () => {
       text: 'review this PR\nLet me know if you need anything else.',
     })
     assert.equal(accepted.status, 200)
-    assert.equal(accepted.body.ok, true)
+    assert.equal(accepted.body.text, 'Could you review this PR?\nLet me know if you need anything else.')
     app2.teardown()
+  })
+
+  it('strips standalone chat preambles and rejects inline preambles or wrapper-only replies', async () => {
+    const zhStandalone = await boot({
+      model: fakeModel({
+        chunks: [{ type: 'text-delta', index: 0, text: '好的，以下是润色后的版本：\n请检查这个接口的超时设置。' }],
+      }),
+    })
+    const resZh = await postPolish(zhStandalone.polishRoute(), { text: '看下接口超时' })
+    assert.equal(resZh.status, 200)
+    assert.equal(resZh.body.text, '请检查这个接口的超时设置。')
+    zhStandalone.teardown()
+
+    const enStandalone = await boot({
+      model: fakeModel({
+        chunks: [{ type: 'text-delta', index: 0, text: 'Here is the polished version:\nPlease check the timeout config.' }],
+      }),
+    })
+    const resEn = await postPolish(enStandalone.polishRoute(), { text: 'check timeout' })
+    assert.equal(resEn.status, 200)
+    assert.equal(resEn.body.text, 'Please check the timeout config.')
+    enStandalone.teardown()
+
+    const inlinePreamble = await boot({
+      model: fakeModel({
+        chunks: [{ type: 'text-delta', index: 0, text: '好的，以下是润色后的版本：请检查接口超时。' }],
+      }),
+    })
+    const resInline = await postPolish(inlinePreamble.polishRoute(), { text: '看下接口超时' })
+    assert.equal(resInline.status, 502)
+    assert.match(resInline.body.message, /chat preamble/)
+    inlinePreamble.teardown()
+
+    const offerOnly = await boot({
+      model: fakeModel({
+        chunks: [{ type: 'text-delta', index: 0, text: '需要我再调整吗？' }],
+      }),
+    })
+    const resOfferOnly = await postPolish(offerOnly.polishRoute(), { text: '看下接口超时' })
+    assert.equal(resOfferOnly.status, 502)
+    assert.match(resOfferOnly.body.message, /offer to keep adjusting/)
+    offerOnly.teardown()
+
+    const preambleOnly = await boot({
+      model: fakeModel({
+        chunks: [{ type: 'text-delta', index: 0, text: '好的，以下是润色后的版本：' }],
+      }),
+    })
+    const resPreambleOnly = await postPolish(preambleOnly.polishRoute(), { text: '看下接口超时' })
+    assert.equal(resPreambleOnly.status, 502)
+    assert.match(resPreambleOnly.body.message, /chat preamble/)
+    preambleOnly.teardown()
+  })
+
+  it('strips outer <draft> tags if the model echoes them back', async () => {
+    const model = fakeModel({
+      chunks: [{ type: 'text-delta', index: 0, text: '<draft>\n请帮我排查这个报错。\n</draft>' }],
+    })
+    const app = await boot({ model })
+    const { status, body } = await postPolish(app.polishRoute(), { text: '帮我看看报错' })
+    assert.equal(status, 200)
+    assert.equal(body.text, '请帮我排查这个报错。')
+    app.teardown()
+  })
+
+  it('masks fenced code blocks with placeholders and restores them byte-for-byte', async () => {
+    const codeBlock = "```js\nconst money = '$& $$ $1';\n  if (a > b) {\n    return 1;\n  }\n```"
+    const tildeBlock = '~~~\nline1\n  line2\n~~~'
+    const draft = `帮我看下这段代码：\n${codeBlock}\n还有日志：\n${tildeBlock}`
+    const model = fakeModel({
+      chunks: [
+        {
+          type: 'text-delta',
+          index: 0,
+          text: '请帮我排查以下这段代码：\n[[DSH_PASTE_0]]\n以及这段日志：\n[[DSH_PASTE_1]]',
+        },
+      ],
+    })
+    const app = await boot({ model })
+    const { status, body } = await postPolish(app.polishRoute(), { text: draft })
+    assert.equal(status, 200)
+    assert.equal(
+      body.text,
+      `请帮我排查以下这段代码：\n${codeBlock}\n以及这段日志：\n${tildeBlock}`,
+    )
+    const sentUser = model.polishCalls()[0].messages[0].content.map((b) => b.text).join('')
+    assert.ok(!sentUser.includes(codeBlock), 'raw code block must not be sent to the model')
+    assert.ok(sentUser.includes('[[DSH_PASTE_0]]'))
+    assert.ok(sentUser.includes('[[DSH_PASTE_1]]'))
+    app.teardown()
+  })
+
+  it('avoids placeholder collisions and rejects dropped, duplicated, or over-cap restored blocks', async () => {
+    const codeBlock = '```txt\nhello\n```'
+    const collisionModel = fakeModel({
+      chunks: [
+        {
+          type: 'text-delta',
+          index: 0,
+          text: '保留 [[DSH_PASTE_0]] 并还原：\n[[DSH_PASTE_1_0]]',
+        },
+      ],
+    })
+    const app1 = await boot({ model: collisionModel })
+    const res1 = await postPolish(app1.polishRoute(), {
+      text: `保留 [[DSH_PASTE_0]] 和代码：\n${codeBlock}`,
+    })
+    assert.equal(res1.status, 200)
+    assert.equal(res1.body.text, `保留 [[DSH_PASTE_0]] 并还原：\n${codeBlock}`)
+    app1.teardown()
+
+    const droppedModel = fakeModel({
+      chunks: [{ type: 'text-delta', index: 0, text: '只剩文字，代码块没了。' }],
+    })
+    const app2 = await boot({ model: droppedModel })
+    const res2 = await postPolish(app2.polishRoute(), { text: `看代码：\n${codeBlock}` })
+    assert.equal(res2.status, 502)
+    assert.equal(res2.body.code, 'model-output')
+    app2.teardown()
+
+    const duplicatedModel = fakeModel({
+      chunks: [{ type: 'text-delta', index: 0, text: '[[DSH_PASTE_0]]\n[[DSH_PASTE_0]]' }],
+    })
+    const app3 = await boot({ model: duplicatedModel })
+    const res3 = await postPolish(app3.polishRoute(), { text: `看代码：\n${codeBlock}` })
+    assert.equal(res3.status, 502)
+    assert.equal(res3.body.code, 'model-output')
+    app3.teardown()
+
+    const bigCode = '```txt\n' + 'x'.repeat(7900) + '\n```'
+    const overCapModel = fakeModel({
+      chunks: [{ type: 'text-delta', index: 0, text: `${'字'.repeat(150)}\n[[DSH_PASTE_0]]` }],
+    })
+    const app4 = await boot({ model: overCapModel })
+    const res4 = await postPolish(app4.polishRoute(), { text: `看：\n${bigCode}` })
+    assert.equal(res4.status, 502)
+    assert.match(res4.body.message, /exceeds 8000 characters/)
+    app4.teardown()
   })
 
   it('accepts a polished draft that legitimately contains quotes or questions', async () => {
@@ -710,7 +937,7 @@ describe('polish model picker', () => {
     app.teardown()
   })
 
-  it('polishes with the pinned model at 自动, ignoring the session selection', async () => {
+  it('polishes with the pinned model with thinking turned off, ignoring the session selection', async () => {
     const model = fakeModel()
     const store = makeEditor()
     store.ref[VOLATILE_WRITE]({ provider: 'q', model: 'zoom' })
@@ -721,16 +948,26 @@ describe('polish model picker', () => {
     })
     assert.equal(status, 200)
     assert.equal(body.ok, true)
-    assert.equal(model.calls.length, 1)
-    assert.equal(model.calls[0].provider, 'q')
-    assert.equal(model.calls[0].model, 'zoom')
-    // No effort id at all: the channel's own default, not the session's `on`
-    // and not the automatic off-switch hint either.
-    assert.ok(
-      model.calls[0].reasoningEffort === undefined || model.calls[0].reasoningEffort === null,
-      'a pinned polish model runs at 自动',
-    )
+    assert.equal(model.classifyCalls().length, 1)
+    assert.equal(model.polishCalls().length, 1)
+    assert.equal(model.polishCalls()[0].provider, 'q')
+    assert.equal(model.polishCalls()[0].model, 'zoom')
+    assert.equal(model.polishCalls()[0].reasoningEffort, 'off')
     app.teardown()
+
+    const noOffModel = fakeModel({
+      modelInfo: { reasoning: { efforts: [{ id: 'light' }], defaultEffort: 'light' } },
+    })
+    const store2 = makeEditor()
+    store2.ref[VOLATILE_WRITE]({ provider: 'q', model: 'zoom' })
+    const app2 = await boot({ model: noOffModel, config: store2.config })
+    const res2 = await postPolish(app2.polishRoute(), {
+      text: '帮我看看这个',
+      selection: { provider: 'p', model: 'm', effort: 'light' },
+    })
+    assert.equal(res2.status, 200)
+    assert.equal(noOffModel.polishCalls()[0].reasoningEffort, undefined)
+    app2.teardown()
   })
 
   it('answers model-unavailable for a pinned model no longer listed, without calling llm', async () => {
@@ -759,17 +996,17 @@ describe('polish model picker', () => {
     assert.equal(status, 200)
     // The session's pick wins; the unsupported effort is dropped, and no
     // reasoningEffort is sent at all.
-    assert.equal(model.calls[0].provider, 'p')
-    assert.equal(model.calls[0].model, 'm')
-    assert.equal(model.calls[0].reasoningEffort, undefined)
+    assert.equal(model.polishCalls()[0].provider, 'p')
+    assert.equal(model.polishCalls()[0].model, 'm')
+    assert.equal(model.polishCalls()[0].reasoningEffort, undefined)
 
     // No selection: the profile default, and the automatic off hint.
     const fallbackModel = fakeModel()
     const fallback = await boot({ model: fallbackModel })
     await postPolish(fallback.polishRoute(), { text: '帮我看看这个' })
-    assert.equal(fallbackModel.calls[0].provider, 'p')
-    assert.equal(fallbackModel.calls[0].model, 'm')
-    assert.equal(fallbackModel.calls[0].reasoningEffort, 'off')
+    assert.equal(fallbackModel.polishCalls()[0].provider, 'p')
+    assert.equal(fallbackModel.polishCalls()[0].model, 'm')
+    assert.equal(fallbackModel.polishCalls()[0].reasoningEffort, 'off')
     fallback.teardown()
     app.teardown()
   })
@@ -813,9 +1050,10 @@ describe('polish model picker', () => {
       selection: { provider: 'p', model: 'm', effort: 'on' },
     })
     assert.equal(status, 200)
-    assert.equal(model.calls.length, 1)
-    assert.equal(model.calls[0].provider, 'q')
-    assert.equal(model.calls[0].model, 'zoom')
+    assert.equal(model.classifyCalls().length, 1)
+    assert.equal(model.polishCalls().length, 1)
+    assert.equal(model.polishCalls()[0].provider, 'q')
+    assert.equal(model.polishCalls()[0].model, 'zoom')
     app.teardown()
   })
 
