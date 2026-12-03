@@ -85,11 +85,11 @@ function makeCtx(model, { editor = null, settings = null } = {}) {
 }
 
 /** Boot the plugin against a stub context and return everything a test needs. */
-async function boot({ model, config = null, editor = null, settings = null } = {}) {
+async function boot({ model, config = null, editor = null, settings = null, timeoutMs } = {}) {
   const { ctx, routes, disposers } = makeCtx(model, { editor, settings })
   // An editor stub carries the config whose volatile ref it commits into; a
   // bare `config` works when a test needs a pre-set value without an editor.
-  apply(ctx, config ?? editor?.config ?? null)
+  apply(ctx, config ?? editor?.config ?? null, timeoutMs !== undefined ? { timeoutMs } : undefined)
   return {
     routes,
     disposers,
@@ -171,6 +171,7 @@ function fakeModel({
   catalogThrowsProvider = null,
 } = {}) {
   const calls = []
+  const stats = { resolveInfoCalls: 0 }
   const providers = [
     { id: 'p', name: 'Provider P' },
     { id: 'q', name: 'Provider Q' },
@@ -184,6 +185,7 @@ function fakeModel({
   }
   return {
     calls,
+    stats,
     llm: {
       stream(options) {
         calls.push(options)
@@ -208,6 +210,7 @@ function fakeModel({
         })()
       },
       async resolveModelInfo() {
+        stats.resolveInfoCalls += 1
         if (infoThrows) throw new Error('metadata is unavailable')
         return modelInfo
       },
@@ -516,6 +519,12 @@ describe('polish route', () => {
     assert.equal(failed.status, 503)
     assert.equal(failed.body.code, 'unavailable')
     throwing.teardown()
+
+    const hanging = await boot({ model: fakeModel({ hangAfterFirstChunk: true }), timeoutMs: 30 })
+    const timedOut = await postPolish(hanging.polishRoute(), { text: '帮我看看' })
+    assert.equal(timedOut.status, 504)
+    assert.equal(timedOut.body.code, 'timeout')
+    hanging.teardown()
   })
 
   it('aborts the upstream call when the client walks away', async () => {
@@ -527,6 +536,36 @@ describe('polish route', () => {
     const { status, body } = await promise
     assert.equal(status, 503)
     assert.equal(body.code, 'unavailable')
+    assert.equal(model.calls.length, 0, 'pre-aborted signal must not start llm.stream')
+    app.teardown()
+  })
+
+  it('resolves model capabilities only once per polish', async () => {
+    const model = fakeModel()
+    const app = await boot({ model })
+    await postPolish(app.polishRoute(), {
+      text: '帮我看看',
+      selection: { provider: 'p', model: 'm', effort: 'on' },
+    })
+    assert.equal(model.stats.resolveInfoCalls, 1)
+    app.teardown()
+  })
+
+  it('shares the timeout budget across the empty-output fallback retry', async () => {
+    const model = fakeModel({
+      chunksQueue: [
+        [{ type: 'text-delta', index: 0, text: '' }],
+        [{ type: 'text-delta', index: 0, text: '' }],
+      ],
+      hangAfterFirstChunk: true,
+    })
+    const app = await boot({ model, timeoutMs: 40 })
+    const started = Date.now()
+    const { status, body } = await postPolish(app.polishRoute(), { text: '帮我看看' })
+    const elapsed = Date.now() - started
+    assert.equal(status, 504)
+    assert.equal(body.code, 'timeout')
+    assert.ok(elapsed < 500, `expected shared timeout budget, took ${elapsed}ms`)
     app.teardown()
   })
 
@@ -563,6 +602,40 @@ describe('polish route', () => {
     assert.equal(status, 502)
     assert.match(body.message, /offer to keep adjusting/)
     app.teardown()
+  })
+
+  it('rejects an English closing offer unless the original draft ended with one', async () => {
+    const chatty = fakeModel({
+      chunks: [
+        {
+          type: 'text-delta',
+          index: 0,
+          text: 'Please explain this error.\nLet me know if you want me to adjust anything!',
+        },
+      ],
+    })
+    const app1 = await boot({ model: chatty })
+    const rejected = await postPolish(app1.polishRoute(), { text: 'explain this error' })
+    assert.equal(rejected.status, 502)
+    assert.match(rejected.body.message, /offer to keep adjusting/)
+    app1.teardown()
+
+    const faithful = fakeModel({
+      chunks: [
+        {
+          type: 'text-delta',
+          index: 0,
+          text: 'Could you review this PR?\nLet me know if you need anything else.',
+        },
+      ],
+    })
+    const app2 = await boot({ model: faithful })
+    const accepted = await postPolish(app2.polishRoute(), {
+      text: 'review this PR\nLet me know if you need anything else.',
+    })
+    assert.equal(accepted.status, 200)
+    assert.equal(accepted.body.ok, true)
+    app2.teardown()
   })
 
   it('accepts a polished draft that legitimately contains quotes or questions', async () => {

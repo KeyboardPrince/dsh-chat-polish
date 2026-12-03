@@ -239,35 +239,6 @@ function sanitizeSuggestion(text) {
 }
 
 /**
- * The 思考档位 ids one model reports, plus its declared default, or an empty
- * pair when they cannot be read. Best-effort by design: the polish proceeds on
- * 自动 when a channel cannot describe its own efforts.
- *
- * @param {{ llm: any }} llmCtx
- * @param {string} provider
- * @param {string} model
- * @returns {Promise<{ efforts: string[], defaultEffort: string | null }>}
- */
-async function modelEfforts(llmCtx, provider, model) {
-  try {
-    const info = await llmCtx.llm.resolveModelInfo(provider, model)
-    const reasoning = info?.reasoning
-    const efforts = Array.isArray(reasoning?.efforts)
-      ? reasoning.efforts
-          .map((entry) => (typeof entry?.id === 'string' ? entry.id : null))
-          .filter((id) => id !== null)
-      : []
-    const declared = reasoning?.defaultEffort
-    return {
-      efforts,
-      defaultEffort: efforts.includes(declared) ? declared : null,
-    }
-  } catch {
-    return { efforts: [], defaultEffort: null }
-  }
-}
-
-/**
  * The ids adapters use for "no thinking this turn".
  *
  * The Harness declares no such id of its own, so the only honest source is what
@@ -279,11 +250,11 @@ const POLISH_MAX_TOKENS_CAP = 32768
 
 /** Normalize a saved `polishModel` into exactly `null | {provider, model}`. */
 function normalizeSavedModel(value) {
-  if (value === undefined || value === null) return null
-  if (typeof value !== 'object' || Array.isArray(value)) return null
-  const { provider, model } = value
-  if (typeof provider !== 'string' || typeof model !== 'string') return null
-  return { provider, model }
+  try {
+    return validatePolishModel(value)
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -311,60 +282,62 @@ async function isModelListed(llmCtx, provider, model) {
  * take the whole picker down.
  */
 async function modelCatalog(llmCtx) {
-  const groups = []
-  for (const provider of llmCtx.llm.listProviders() ?? []) {
-    if (typeof provider?.id !== 'string') continue
-    try {
-      const models = await llmCtx.llm.listModels(provider.id)
-      groups.push({
-        id: provider.id,
-        name: typeof provider.name === 'string' ? provider.name : provider.id,
-        models: models
-          .filter((entry) => typeof entry?.id === 'string')
-          .map((entry) => ({
-            id: entry.id,
-            name: typeof entry.name === 'string' ? entry.name : entry.id,
-          })),
-      })
-    } catch {
-      // Enumeration failure for one provider only: skip that group.
-    }
-  }
-  return groups
+  const providers = (llmCtx.llm.listProviders() ?? []).filter((provider) => typeof provider?.id === 'string')
+  const groups = await Promise.all(
+    providers.map(async (provider) => {
+      try {
+        const models = await llmCtx.llm.listModels(provider.id)
+        return {
+          id: provider.id,
+          name: typeof provider.name === 'string' ? provider.name : provider.id,
+          models: models
+            .filter((entry) => typeof entry?.id === 'string')
+            .map((entry) => ({
+              id: entry.id,
+              name: typeof entry.name === 'string' ? entry.name : entry.id,
+            })),
+        }
+      } catch {
+        // Enumeration failure for one provider only: skip that group.
+        return null
+      }
+    }),
+  )
+  return groups.filter((group) => group !== null)
 }
 
 /**
- * Call hints read from the model's own metadata, or empty values when the
- * metadata cannot be read — failing to read it must not block a polish.
+ * Read a model's reasoning capabilities and output cap in one `resolveModelInfo`
+ * call. Best-effort by design: failing to read metadata must not block a polish.
  *
- * `effort` is the reasoning switch to ask for. Polishing a draft is a
- * mechanical task, and on channels where the thinking phase is the SERVER
- * DEFAULT, a thinking model can spend the whole response on reasoning and emit
- * no polished text at all. So ask for the model's own off switch, and only when
- * it lists one.
- *
- * `maxTokens` is the model's own declared output cap, kept under
- * POLISH_MAX_TOKENS_CAP. It is used only on the fallback call.
+ * @param {{ llm: any }} llmCtx
+ * @param {string} provider
+ * @param {string} model
+ * @returns {Promise<{ efforts: string[], defaultEffort: string | null, offEffort: string | undefined, maxTokens: number | undefined }>}
  */
-async function modelCallHints(llmCtx, provider, model) {
+async function resolveModelCapabilities(llmCtx, provider, model) {
   try {
     const info = await llmCtx.llm.resolveModelInfo?.(provider, model)
-    const efforts = info?.reasoning?.efforts
+    const reasoning = info?.reasoning
+    const efforts = Array.isArray(reasoning?.efforts)
+      ? reasoning.efforts
+          .map((entry) => (typeof entry?.id === 'string' ? entry.id : null))
+          .filter((id) => id !== null)
+      : []
+    const declaredDefault = reasoning?.defaultEffort
+    const defaultEffort = efforts.includes(declaredDefault) ? declaredDefault : null
     // Ask for the model's OWN id. The wire carries the id the model declared,
     // so answering `off` to a model that calls the switch `disabled` asks for a
     // level it never offered — and the call comes back with no text.
-    const offSwitch = Array.isArray(efforts)
-      ? efforts.find((entry) => NO_THINKING_EFFORTS.has(entry?.id))
-      : undefined
-    const effort = offSwitch?.id
-    const declared = info?.defaultMaxTokens
+    const offEffort = efforts.find((id) => NO_THINKING_EFFORTS.has(id))
+    const declaredMaxTokens = info?.defaultMaxTokens
     const maxTokens =
-      typeof declared === 'number' && Number.isSafeInteger(declared) && declared > 0
-        ? Math.min(declared, POLISH_MAX_TOKENS_CAP)
+      typeof declaredMaxTokens === 'number' && Number.isSafeInteger(declaredMaxTokens) && declaredMaxTokens > 0
+        ? Math.min(declaredMaxTokens, POLISH_MAX_TOKENS_CAP)
         : undefined
-    return { effort, maxTokens }
+    return { efforts, defaultEffort, offEffort, maxTokens }
   } catch {
-    return { effort: undefined, maxTokens: undefined }
+    return { efforts: [], defaultEffort: null, offEffort: undefined, maxTokens: undefined }
   }
 }
 
@@ -374,10 +347,13 @@ async function modelCallHints(llmCtx, provider, model) {
  * produced something while the text channel stayed empty is a different failure
  * from silence, and saying which is what makes the error actionable.
  */
-async function runCall(llmCtx, options, signal = null) {
+async function runCall(llmCtx, options, signal = null, timeoutMs = EDIT_TIMEOUT_MS) {
+  if (signal?.aborted) throw failed('the client disconnected', 'unavailable')
+  if (timeoutMs <= 0) throw failed('the polish timed out', 'timeout')
   const controller = new AbortController()
-  signal?.addEventListener('abort', () => controller.abort(), { once: true })
-  const timer = setTimeout(() => controller.abort(), EDIT_TIMEOUT_MS)
+  const onAbort = () => controller.abort()
+  signal?.addEventListener('abort', onAbort, { once: true })
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   let text = ''
   let reasoning = ''
   try {
@@ -392,6 +368,7 @@ async function runCall(llmCtx, options, signal = null) {
     throw failed(typeof error?.message === 'string' ? error.message : 'the model call failed', 'unavailable')
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
   }
   return { text, reasoning }
 }
@@ -414,7 +391,18 @@ async function runCall(llmCtx, options, signal = null) {
  */
 async function rewritePrompt(
   llmCtx,
-  { prompt, instruction, system, maxChars, override = null, effort = null, forceAuto = false, signal = null },
+  {
+    prompt,
+    instruction,
+    system,
+    maxChars,
+    override = null,
+    effort = null,
+    forceAuto = false,
+    signal = null,
+    capabilities = null,
+    timeoutMs = EDIT_TIMEOUT_MS,
+  },
 ) {
   const selection = override ?? llmCtx.agentDefaultModel.currentSelection()
   const provider = selection?.provider
@@ -428,13 +416,13 @@ async function rewritePrompt(
   // `forceAuto` is stricter: it sends NO effort at all (the channel default),
   // which is what a pinned polish model does — the session's effort id must
   // never leak into a model it was not chosen for.
-  const hints = await modelCallHints(llmCtx, provider, model)
+  const caps = capabilities ?? (await resolveModelCapabilities(llmCtx, provider, model))
   const effectiveEffort = forceAuto
     ? undefined
     : effort !== null
       ? effort
-      : hints.effort
-  const { maxTokens } = hints
+      : caps.offEffort
+  const { maxTokens } = caps
   const base = {
     provider,
     model,
@@ -468,6 +456,7 @@ async function rewritePrompt(
   // produced no text is retried ONCE with the channel's own thinking default
   // and an explicit output cap. When neither call produces text, both calls'
   // facts go into the error.
+  const deadline = Date.now() + timeoutMs
   const attempts = []
   const record = (label, r) =>
     attempts.push({ label, textChars: r.text.length, reasoningChars: r.reasoning.length })
@@ -478,9 +467,12 @@ async function rewritePrompt(
       ...effectiveEffort !== undefined ? { reasoningEffort: effectiveEffort } : {},
     },
     signal,
+    Math.max(1, deadline - Date.now()),
   )
   record(`effort=${effectiveEffort ?? 'channel-default'} maxTokens=none`, result)
   if (sanitizeSuggestion(result.text) === '' && (effectiveEffort !== undefined || maxTokens !== undefined)) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw failed('the polish timed out', 'timeout')
     // An explicit 思考档位 is the user's standing choice for THIS polish, so
     // the retry keeps it; only an automatic "off" hint is dropped, because the
     // first call's emptiness is evidence that the channel answers the other
@@ -494,6 +486,7 @@ async function rewritePrompt(
         ...maxTokens !== undefined ? { maxTokens } : {},
       },
       signal,
+      remaining,
     )
     record(`effort=${retryEffort ?? 'channel-default'} maxTokens=${maxTokens ?? 'none'}`, result)
   }
@@ -807,6 +800,11 @@ function polishChatWrapper(original, polished) {
   if (/(\n|^)\s*(如果|若|需要|要不要|要不要我|希望|如需|告诉我)[^\n]{0,20}(再|进一步|继续|调整|修改|改)\S{0,6}(吗|么|？|\?)[？?]?\s*$/.test(out)) {
     return 'result ends with an offer to keep adjusting instead of the polished text'
   }
+  const enClosingOffer =
+    /(^|\n)\s*(?:(?:please\s+)?let me know if you(?:'d| would| want| need)|would you like me to|do you want me to|feel free to (?:let me know|ask) if|hope this helps)[^\n]{0,100}[.!?]?\s*$/i
+  if (enClosingOffer.test(out) && !enClosingOffer.test(original.trim())) {
+    return 'result ends with an offer to keep adjusting instead of the polished text'
+  }
   return null
 }
 
@@ -819,7 +817,11 @@ function polishChatWrapper(original, polished) {
  * @param {{ text: string, selection: { provider: string, model: string, effort: string | null } | null, attachments: boolean, polishModel: { provider: string, model: string } | null }} input
  * @returns {Promise<string>} the polished draft
  */
-async function polishDraft(llmCtx, { text, selection, attachments, polishModel = null }, signal = null) {
+async function polishDraft(
+  llmCtx,
+  { text, selection, attachments, polishModel = null, timeoutMs = EDIT_TIMEOUT_MS },
+  signal = null,
+) {
   // A pinned polish model outranks EVERYTHING the request says: the session's
   // model and effort id are ignored, and the pinned model always runs at 自动
   // (no effort id at all). A route no longer registered fails loudly — never a
@@ -847,11 +849,11 @@ async function polishDraft(llmCtx, { text, selection, attachments, polishModel =
   // 自动 behaviour (ask for "off" when the model offers that switch). A level
   // the model does not actually offer would fail opaquely inside the adapter,
   // so it is dropped to 自动 instead of failing the whole polish.
-  let effort = null
-  if (selection?.effort) {
-    const { efforts: supported } = await modelEfforts(llmCtx, provider, model)
-    effort = supported.includes(selection.effort) ? selection.effort : null
-  }
+  const capabilities = await resolveModelCapabilities(llmCtx, provider, model)
+  const effort =
+    !forceAuto && selection?.effort && capabilities.efforts.includes(selection.effort)
+      ? selection.effort
+      : null
   const suggestion = await rewritePrompt(llmCtx, {
     prompt: text,
     instruction: 'Polish this draft so it reads as one clear, complete message; keep my intent and language.',
@@ -859,6 +861,8 @@ async function polishDraft(llmCtx, { text, selection, attachments, polishModel =
     effort,
     forceAuto,
     signal,
+    capabilities,
+    timeoutMs,
     system: polishSystemPrompt(attachments === true),
     maxChars: MAX_RESULT_CHARS,
   })
@@ -877,7 +881,9 @@ async function polishDraft(llmCtx, { text, selection, attachments, polishModel =
  * @param {import('cordis').Context} ctx
  * @param {{ polishModel?: { get(): unknown } }} [config]
  */
-export function apply(ctx, config) {
+export function apply(ctx, config, options = {}) {
+  const editTimeoutMs =
+    typeof options?.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : EDIT_TIMEOUT_MS
   /**
    * The injected optional services (`llm`, `agentDefaultModel`) once they
    * exist, or `null` in a profile with no model configured. The polish route
@@ -949,6 +955,7 @@ export function apply(ctx, config) {
             selection,
             attachments,
             polishModel: savedPolishModel(),
+            timeoutMs: editTimeoutMs,
           },
           request?.signal ?? null,
         )
@@ -989,17 +996,13 @@ export function apply(ctx, config) {
         if (body === null || typeof body !== 'object') {
           throw badRequest('body must be a JSON object')
         }
-        const raw = body.polishModel
         let next = null
-        if (raw !== undefined && raw !== null) {
-          if (
-            typeof raw !== 'object' || Array.isArray(raw) ||
-            typeof raw.provider !== 'string' || raw.provider.trim() === '' ||
-            typeof raw.model !== 'string' || raw.model.trim() === ''
-          ) {
-            throw badRequest('"polishModel" must be null or carry non-empty "provider" and "model"')
-          }
-          next = { provider: raw.provider.trim(), model: raw.model.trim() }
+        try {
+          next = validatePolishModel(body.polishModel)
+        } catch (error) {
+          throw badRequest(error.message)
+        }
+        if (next !== null) {
           if (!modelServices) throw failed('model services are not available', 'unavailable')
           if (!(await isModelListed(modelServices, next.provider, next.model))) {
             throw badRequest(`model "${next.provider}/${next.model}" is not in the current model list`)

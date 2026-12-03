@@ -349,7 +349,7 @@ async function mountIcon({
     },
     get polishButton() {
       return [...iconContainer.querySelectorAll('button')].find((b) =>
-        ['AI 润色', '润色中…(再点一次取消)'].includes(b.getAttribute('aria-label')),
+        ['AI 润色', '润色中…（再点一次取消）'].includes(b.getAttribute('aria-label')),
       )
     },
     get undoButton() {
@@ -433,6 +433,12 @@ async function mountConfig({ catalogImpl, configImpl } = {}) {
     },
     get menu() {
       return container.querySelector('[data-model-menu]')
+    },
+    get searchInput() {
+      return container.querySelector('[data-model-search]')
+    },
+    get emptyState() {
+      return container.querySelector('[data-model-empty]')
     },
     rows: () => [...container.querySelectorAll('[data-model-row]')],
     rowByText: (text) =>
@@ -563,7 +569,7 @@ describe('composer seat', { skip }, () => {
       'the button checks the cap itself instead of earning a 400',
     )
     assert.deepEqual(icon.notices, [
-      { level: 'error', text: `内容太长,暂不支持润色(超过 8000 字符)。` },
+      { level: 'error', text: `内容太长，暂不支持润色（超过 8000 字符）。` },
     ])
     icon.unmountIcon()
   })
@@ -607,7 +613,7 @@ describe('composer seat', { skip }, () => {
     await icon.flush()
     assert.equal(icon.draftNow, '帮我看看')
     assert.equal(icon.undoButton ?? null, null)
-    assert.deepEqual(icon.notices.at(-1), { level: 'info', text: '已撤销,输入框回到润色前的内容。' })
+    assert.deepEqual(icon.notices.at(-1), { level: 'info', text: '已撤销，输入框回到润色前的内容。' })
     icon.unmountIcon()
   })
 
@@ -628,26 +634,42 @@ describe('composer seat', { skip }, () => {
     icon.unmountIcon()
   })
 
-  it('drops a result the user typed over while it was in flight', async () => {
+  it('drops a result and aborts the in-flight request when the user edits or clears the draft', async () => {
+    let aborted = false
     const icon = await mountIcon({
       draft: '帮我看看',
-      fetchImpl: (url) =>
-        String(url).endsWith(POLISH_ROUTE)
-          ? Promise.resolve(jsonResponse({ ok: true, text: '请帮我看看。' }))
-          : Promise.resolve(jsonResponse({ ok: true })),
+      fetchImpl: (url, options) => {
+        if (String(url).endsWith(POLISH_ROUTE)) {
+          return new Promise((_, reject) => {
+            options.signal?.addEventListener('abort', () => {
+              aborted = true
+              reject(new Error('aborted'))
+            })
+          })
+        }
+        return Promise.resolve(jsonResponse({ ok: true }))
+      },
     })
     const click = icon.clickPolish()
     icon.setDraft('我先改一句')
     await click
     await icon.flush()
+    assert.equal(aborted, true, 'editing the draft aborts the in-flight fetch immediately')
     assert.equal(icon.draftNow, '我先改一句', 'the newer text wins')
-    assert.deepEqual(icon.notices, [{ level: 'info', text: '润色期间内容被修改,已放弃本次结果。' }])
+    assert.deepEqual(icon.notices, [{ level: 'info', text: '润色期间内容被修改，已放弃本次结果。' }])
+
+    aborted = false
+    const click2 = icon.clickPolish()
+    icon.setDraft('')
+    await click2
+    await icon.flush()
+    assert.equal(aborted, true, 'clearing the draft also aborts the in-flight fetch')
     icon.unmountIcon()
   })
 
   it('maps a rejected request to the sentence that names the way out', async () => {
     for (const [code, expected] of [
-      ['model-output', '模型这次没有给出可用的正文。再试一次,或换个模型。'],
+      ['model-output', '模型这次没有给出可用的正文。再试一次，或换个模型。'],
       ['unavailable', '模型服务暂时不可用。稍后再试。'],
       ['timeout', '模型想太久超时了。稍后再试。'],
       ['bad-request', '这次润色请求被拒绝了。再试一次。'],
@@ -680,7 +702,7 @@ describe('composer seat', { skip }, () => {
     assert.equal(icon.draftNow, '帮我看看')
     assert.equal(icon.undoButton ?? null, null)
     assert.deepEqual(icon.notices, [
-      { level: 'error', text: '模型这次没有给出可用的正文。再试一次,或换个模型。' },
+      { level: 'error', text: '模型这次没有给出可用的正文。再试一次，或换个模型。' },
     ])
     icon.unmountIcon()
   })
@@ -745,16 +767,31 @@ describe('bundle model picker', { skip }, () => {
     cfg.unmountConfig()
   })
 
-  it('shows a red line under the control when saving fails', async () => {
+  it('shows a red line under the control when saving fails and clears it when re-picking', async () => {
     const cfg = await mountConfig({
-      catalogImpl: () => Promise.resolve(jsonResponse({ ok: true, groups: [], saved: null })),
+      catalogImpl: () =>
+        Promise.resolve(
+          jsonResponse({
+            ok: true,
+            groups: [{ id: 'prov-a', name: 'Provider A', models: [{ id: 'model-1', name: 'Model One' }] }],
+            saved: null,
+          }),
+        ),
       configImpl: () => Promise.resolve(jsonResponse({ ok: false, code: 'bad-request', message: 'rejected' }, 400)),
     })
+    assert.equal(cfg.saveButton.disabled, true, 'save is disabled when selection matches saved')
+    await cfg.click(cfg.trigger)
+    await cfg.click(cfg.rowByText('Provider A / Model One'))
+    assert.equal(cfg.saveButton.disabled, false, 'save enables once selection changes')
     await cfg.click(cfg.saveButton)
     await cfg.flush()
     assert.ok(cfg.errorLine, 'the failure renders a red line under the control')
     assert.equal(cfg.errorLine.getAttribute('role'), 'alert')
     assert.match(cfg.errorLine.textContent, /保存失败/)
+
+    await cfg.click(cfg.trigger)
+    await cfg.click(cfg.rowByText('跟随对话模型（默认）'))
+    assert.equal(cfg.errorLine ?? null, null, 're-picking clears the previous error line')
     cfg.unmountConfig()
   })
 
@@ -795,5 +832,71 @@ describe('bundle model picker', { skip }, () => {
     await cfg.flush()
     assert.ok(catalogCalls > before, 'clicking reload refetches the catalog')
     cfg.unmountConfig()
+  })
+
+  it('shows loading state while fetching catalog and disables save until dirty', async () => {
+    let resolveCatalog
+    const cfg = await mountConfig({
+      catalogImpl: () =>
+        new Promise((resolve) => {
+          resolveCatalog = resolve
+        }),
+    })
+    assert.match(cfg.trigger.textContent, /加载中…/)
+    assert.equal(cfg.trigger.disabled, true)
+    assert.equal(cfg.saveButton.disabled, true)
+
+    await deps.act(async () => {
+      resolveCatalog(
+        jsonResponse({
+          ok: true,
+          groups: [{ id: 'prov-a', name: 'Provider A', models: [{ id: 'model-1', name: 'Model One' }] }],
+          saved: null,
+        }),
+      )
+    })
+    await cfg.flush()
+    assert.equal(cfg.trigger.disabled, false)
+    assert.match(cfg.trigger.textContent, /跟随对话模型（默认）/)
+    assert.equal(cfg.saveButton.disabled, true)
+    cfg.unmountConfig()
+  })
+
+  it('filters models via the search input in the dropdown menu', async () => {
+    const cfg = await mountConfig({
+      catalogImpl: () =>
+        Promise.resolve(
+          jsonResponse({
+            ok: true,
+            groups: [
+              { id: 'prov-a', name: 'Provider A', models: [{ id: 'alpha', name: 'Alpha' }] },
+              { id: 'prov-b', name: 'Provider B', models: [{ id: 'beta', name: 'Beta' }] },
+            ],
+            saved: null,
+          }),
+        ),
+    })
+    await cfg.click(cfg.trigger)
+    assert.ok(cfg.searchInput, 'search input renders when catalog has models')
+    const { Simulate } = await import('react-dom/test-utils')
+    await deps.act(async () => {
+      Simulate.change(cfg.searchInput, { target: { value: 'beta' } })
+    })
+    assert.equal(cfg.rows().length, 1)
+    assert.ok(cfg.rowByText('Provider B / Beta'))
+
+    await deps.act(async () => {
+      Simulate.change(cfg.searchInput, { target: { value: 'nonexistent' } })
+    })
+    assert.equal(cfg.rows().length, 0)
+    assert.match(cfg.emptyState.textContent, /没有匹配的模型/)
+    cfg.unmountConfig()
+  })
+
+  it('keeps locale/*.json scoped to meta only', async () => {
+    const zh = JSON.parse(await readFile(join(here, '..', 'locale', 'zh.json'), 'utf8'))
+    const en = JSON.parse(await readFile(join(here, '..', 'locale', 'en.json'), 'utf8'))
+    assert.deepEqual(Object.keys(zh), ['meta'])
+    assert.deepEqual(Object.keys(en), ['meta'])
   })
 })

@@ -2,13 +2,5 @@
   "meta": {
     "title": "聊天润色",
     "description": "在聊天输入框里加一个星形按钮，就地润色草稿；档位由模型按草稿自己选。默认零设置，可选项只有一个：润色模型，在插件详情页里。"
-  },
-  "polishErrModelUnavailable": "润色模型不可用，请在插件详情页重新选择。",
-  "polishModelLabel": "润色模型",
-  "polishModelFollow": "跟随对话模型（默认）",
-  "polishModelSave": "保存",
-  "polishModelSaved": "已保存",
-  "polishModelInvalid": "已失效，请重新选择",
-  "polishModelReload": "重新加载列表",
-  "polishModelErrSave": "保存失败，请重试。"
+  }
 }

@@ -79,19 +79,22 @@ window.__ModuleLoader__.load({
         polishModelInvalid: 'No longer available — choose again',
         polishModelReload: 'Reload list',
         polishModelErrSave: 'Save failed. Try again.',
+        polishModelLoading: 'Loading…',
+        polishModelSearch: 'Search models…',
+        polishModelNoMatch: 'No matching models',
       },
       zh: {
         polish: 'AI 润色',
-        polishBusy: '润色中…(再点一次取消)',
-        polishTooLong: '内容太长,暂不支持润色(超过 {max} 字符)。',
-        polishChanged: '润色期间内容被修改,已放弃本次结果。',
-        polishErrModelOutput: '模型这次没有给出可用的正文。再试一次,或换个模型。',
+        polishBusy: '润色中…（再点一次取消）',
+        polishTooLong: '内容太长，暂不支持润色（超过 {max} 字符）。',
+        polishChanged: '润色期间内容被修改，已放弃本次结果。',
+        polishErrModelOutput: '模型这次没有给出可用的正文。再试一次，或换个模型。',
         polishErrUnavailable: '模型服务暂时不可用。稍后再试。',
         polishErrTimeout: '模型想太久超时了。稍后再试。',
         polishErrBadRequest: '这次润色请求被拒绝了。再试一次。',
         polishCancelled: '已取消润色。',
         polishUndo: '撤销润色',
-        polishUndone: '已撤销,输入框回到润色前的内容。',
+        polishUndone: '已撤销，输入框回到润色前的内容。',
         polishErrModelUnavailable: '润色模型不可用，请在插件详情页重新选择。',
         polishModelLabel: '润色模型',
         polishModelFollow: '跟随对话模型（默认）',
@@ -100,6 +103,9 @@ window.__ModuleLoader__.load({
         polishModelInvalid: '已失效，请重新选择',
         polishModelReload: '重新加载列表',
         polishModelErrSave: '保存失败，请重试。',
+        polishModelLoading: '加载中…',
+        polishModelSearch: '搜索模型…',
+        polishModelNoMatch: '没有匹配的模型',
       },
     }
 
@@ -142,8 +148,7 @@ window.__ModuleLoader__.load({
       const selection = useProjection('modelSelection', (view) => view?.next ?? view?.lastUsed ?? null)
       const [busy, setBusy] = useState(false)
       const [undo, setUndo] = useState(null)
-      const polishRef = useRef(null)
-      const abortRef = useRef(null)
+      const inFlightRef = useRef(null)
       const notifyRef = useRef(notify)
       notifyRef.current = notify
       const inputRef = useRef(null)
@@ -155,10 +160,23 @@ window.__ModuleLoader__.load({
       // switch unmounts it), and its abort reaches the Host's llm call.
       useEffect(
         () => () => {
-          abortRef.current?.abort()
+          if (inFlightRef.current) {
+            inFlightRef.current.reason = 'unmount'
+            inFlightRef.current.controller.abort()
+          }
         },
         [],
       )
+
+      // Editing (or clearing) the draft while a polish is in flight aborts the
+      // request immediately instead of wasting tokens on a result that would be
+      // dropped anyway.
+      useEffect(() => {
+        const current = inFlightRef.current
+        if (!busy || current === null || draft === current.snapshot) return
+        current.reason = 'changed'
+        current.controller.abort()
+      }, [draft, busy])
 
       // The undo offer dies at the first user action that touches the draft
       // again: manual edits arrive here as a draft change, another polish
@@ -192,7 +210,10 @@ window.__ModuleLoader__.load({
       const runPolish = useCallback(async () => {
         if (busy) {
           // A second click on a spinning icon cancels the polish.
-          abortRef.current?.abort()
+          if (inFlightRef.current) {
+            inFlightRef.current.reason = 'cancelled'
+            inFlightRef.current.controller.abort()
+          }
           return
         }
         const t0 = t
@@ -204,7 +225,8 @@ window.__ModuleLoader__.load({
         }
         const snapshot = text
         const controller = new AbortController()
-        abortRef.current = controller
+        const inFlight = { snapshot, controller, reason: null }
+        inFlightRef.current = inFlight
         setBusy(true)
         try {
           const response = await fetch(POLISH_ROUTE, {
@@ -260,13 +282,15 @@ window.__ModuleLoader__.load({
           setUndo({ before: snapshot, polished })
         } catch (error) {
           if (controller.signal.aborted) {
-            notifyRef.current?.('info', t0 ? t0('polishCancelled') : 'cancelled')
+            const key = inFlight.reason === 'changed' ? 'polishChanged' : 'polishCancelled'
+            const fallback = inFlight.reason === 'changed' ? 'dropped' : 'cancelled'
+            notifyRef.current?.('info', t0 ? t0(key) : fallback)
             return
           }
           notifyRef.current?.('error', t0 ? t0('polishErrUnavailable') : 'unavailable')
         } finally {
           setBusy(false)
-          if (abortRef.current === controller) abortRef.current = null
+          if (inFlightRef.current === inFlight) inFlightRef.current = null
         }
       }, [busy, selection, t])
 
@@ -355,7 +379,6 @@ window.__ModuleLoader__.load({
         h(
           'button',
           {
-            ref: polishRef,
             type: 'button',
             'aria-label': label,
             title: label,
@@ -443,6 +466,12 @@ window.__ModuleLoader__.load({
       return null
     }
 
+    function sameModel(a, b) {
+      if (a === null && b === null) return true
+      if (a === null || b === null) return false
+      return a.provider === b.provider && a.model === b.model
+    }
+
     /**
      * The bundle-detail model picker — a grouped dropdown plus its own Save —
      * rendered on the plugin's page through the keyed `plugins.bundle.config`
@@ -463,14 +492,18 @@ window.__ModuleLoader__.load({
      */
     const PolishModelConfig = function PolishModelConfig({ t }) {
       const [catalog, setCatalog] = useState({ status: 'loading', groups: [] })
+      const [saved, setSaved] = useState(null)
       const [selected, setSelected] = useState(null)
       const [saveState, setSaveState] = useState('idle')
       const [menuOpen, setMenuOpen] = useState(false)
+      const [query, setQuery] = useState('')
       const [hover, setHover] = useState(null)
       const wrapperRef = useRef(null)
       const triggerRef = useRef(null)
       const menuRef = useRef(null)
+      const searchRef = useRef(null)
       const saveTimerRef = useRef(null)
+      const catalogAbortRef = useRef(null)
 
       const followLabel = t?.('polishModelFollow') ?? 'Follow the conversation model (default)'
       const invalidLabel = t?.('polishModelInvalid') ?? 'No longer available — choose again'
@@ -478,28 +511,40 @@ window.__ModuleLoader__.load({
       const saveLabel = t?.('polishModelSave') ?? 'Save'
       const savedLabel = t?.('polishModelSaved') ?? 'Saved'
       const saveErrorLabel = t?.('polishModelErrSave') ?? 'Save failed. Try again.'
+      const loadingLabel = t?.('polishModelLoading') ?? 'Loading…'
+      const searchPlaceholder = t?.('polishModelSearch') ?? 'Search models…'
+      const noMatchLabel = t?.('polishModelNoMatch') ?? 'No matching models'
 
       // Read the catalog on mount. A failed read degrades to the reload row
       // instead of blanking the control, so the picker stays usable as "follow".
       const loadCatalog = useCallback(async () => {
+        catalogAbortRef.current?.abort()
+        const controller = new AbortController()
+        catalogAbortRef.current = controller
         setCatalog((current) => ({ ...current, status: 'loading' }))
         try {
           const response = await fetch(CATALOG_ROUTE, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({}),
+            signal: controller.signal,
           })
+          if (controller.signal.aborted) return
           const body = await response.json().catch(() => null)
+          if (controller.signal.aborted) return
           if (!response.ok || body?.ok !== true || !Array.isArray(body.groups)) {
             setCatalog({ status: 'error', groups: [] })
             return
           }
+          const initial = body.saved ?? null
           setCatalog({ status: 'ready', groups: body.groups })
           // The draft opens on what is already saved, so the trigger shows the
           // current value; a saved model that vanished is the one case where
           // that value is no longer in the menu.
-          setSelected(body.saved ?? null)
+          setSaved(initial)
+          setSelected(initial)
         } catch {
+          if (controller.signal.aborted) return
           setCatalog({ status: 'error', groups: [] })
         }
       }, [])
@@ -508,43 +553,75 @@ window.__ModuleLoader__.load({
         loadCatalog()
       }, [loadCatalog])
 
-      // The brief "Saved" revert timer dies with the control.
-      useEffect(() => () => clearTimeout(saveTimerRef.current), [])
+      // Abort any in-flight catalog read and clear the "Saved" timer on unmount.
+      useEffect(
+        () => () => {
+          catalogAbortRef.current?.abort()
+          clearTimeout(saveTimerRef.current)
+        },
+        [],
+      )
 
       // Clicking outside the picker closes its menu.
       useEffect(() => {
         if (!menuOpen) return
         const onPointerDown = (event) => {
-          if (!wrapperRef.current?.contains(event.target)) setMenuOpen(false)
+          if (!wrapperRef.current?.contains(event.target)) {
+            setMenuOpen(false)
+            setQuery('')
+          }
         }
         document.addEventListener('mousedown', onPointerDown)
         return () => document.removeEventListener('mousedown', onPointerDown)
       }, [menuOpen])
 
-      // Opening the menu lands focus on the current choice (or the first row).
+      // Opening the menu lands focus on the search box (when present) or the
+      // current choice (or the first row).
       useEffect(() => {
         if (!menuOpen) return
+        if (searchRef.current) {
+          searchRef.current.focus()
+          return
+        }
         const rows = [...(menuRef.current?.querySelectorAll('[data-model-row]') ?? [])]
         const checked = rows.find((row) => row.getAttribute('aria-checked') === 'true')
         ;(checked ?? rows[0])?.focus()
       }, [menuOpen])
 
       const entry = findModelEntry(catalog.groups, selected)
-      const triggerLabel =
-        catalog.status !== 'ready' || selected === null
+      const isLoading = catalog.status === 'loading'
+      const triggerLabel = isLoading
+        ? loadingLabel
+        : catalog.status !== 'ready' || selected === null
           ? followLabel
           : entry
             ? `${entry.group.name} / ${entry.model.name}`
             : invalidLabel
 
+      const isDirty = catalog.status === 'ready' ? !sameModel(selected, saved) : false
+      const saveDisabled = saveState === 'saving' || isLoading || (catalog.status === 'ready' && !isDirty)
+
       const closeMenu = useCallback(() => {
         setMenuOpen(false)
+        setQuery('')
         triggerRef.current?.focus()
       }, [])
 
       // Arrows walk the rows (and cycle), Home/End jump; Esc closes and returns
-      // focus to the trigger. Enter/Space fall through to the row buttons.
+      // focus to the trigger. When focus is inside the search box, only
+      // ArrowDown (into the list) and Esc are intercepted.
       const onMenuKeyDown = (event) => {
+        if (document.activeElement === searchRef.current) {
+          if (event.key === 'ArrowDown') {
+            event.preventDefault()
+            const first = menuRef.current?.querySelector('[data-model-row]')
+            first?.focus()
+          } else if (event.key === 'Escape') {
+            event.preventDefault()
+            closeMenu()
+          }
+          return
+        }
         const rows = [...(menuRef.current?.querySelectorAll('[data-model-row]') ?? [])]
         if (rows.length === 0) return
         const index = rows.indexOf(document.activeElement)
@@ -569,6 +646,9 @@ window.__ModuleLoader__.load({
       const pick = (value) => {
         setSelected(value)
         setMenuOpen(false)
+        setQuery('')
+        clearTimeout(saveTimerRef.current)
+        setSaveState('idle')
         triggerRef.current?.focus()
       }
 
@@ -585,6 +665,7 @@ window.__ModuleLoader__.load({
             setSaveState('error')
             return
           }
+          setSaved(body.saved !== undefined ? body.saved : selected)
           setSaveState('saved')
           clearTimeout(saveTimerRef.current)
           saveTimerRef.current = setTimeout(() => setSaveState('idle'), 1500)
@@ -592,6 +673,28 @@ window.__ModuleLoader__.load({
           setSaveState('error')
         }
       }, [selected])
+
+      const totalModels = catalog.groups.reduce((sum, g) => sum + (g.models?.length ?? 0), 0)
+      const trimmedQuery = query.trim().toLowerCase()
+      const showFollow = trimmedQuery === '' || followLabel.toLowerCase().includes(trimmedQuery)
+      const filteredGroups =
+        trimmedQuery === ''
+          ? catalog.groups
+          : catalog.groups
+              .map((group) => {
+                const groupMatch =
+                  group.name.toLowerCase().includes(trimmedQuery) ||
+                  group.id.toLowerCase().includes(trimmedQuery)
+                const models = groupMatch
+                  ? group.models ?? []
+                  : (group.models ?? []).filter(
+                      (m) =>
+                        m.name.toLowerCase().includes(trimmedQuery) ||
+                        m.id.toLowerCase().includes(trimmedQuery),
+                    )
+                return models.length > 0 ? { ...group, models } : null
+              })
+              .filter((g) => g !== null)
 
       // --- host-token styles (docs/dsh-ui-spec.md §5, §9) ---------------------
       const labelStyle = {
@@ -611,13 +714,14 @@ window.__ModuleLoader__.load({
         border: 0,
         borderRadius: 'var(--dsw-radius-md, 12px)',
         background:
-          hover === 'trigger'
+          !isLoading && hover === 'trigger'
             ? 'var(--dsw-alias-interactive-bg-hover)'
             : 'var(--dsw-alias-bg-module-platform)',
         color: 'var(--dsw-alias-label-primary)',
         fontSize: 14,
         lineHeight: '22px',
-        cursor: 'pointer',
+        cursor: isLoading ? 'not-allowed' : 'pointer',
+        opacity: isLoading ? 0.4 : 1,
         outlineOffset: 2,
       }
       const saveStyle = {
@@ -626,14 +730,14 @@ window.__ModuleLoader__.load({
         border: 0,
         borderRadius: 'var(--dsw-radius-md, 12px)',
         background:
-          hover === 'save'
+          !saveDisabled && hover === 'save'
             ? 'var(--dsw-alias-button-primary-hover)'
             : 'var(--dsw-alias-button-primary-fill)',
         color: 'var(--dsw-alias-label-primary-foreground)',
         fontSize: 14,
         lineHeight: '22px',
-        cursor: saveState === 'saving' ? 'not-allowed' : 'pointer',
-        opacity: saveState === 'saving' ? 0.4 : 1,
+        cursor: saveDisabled ? 'not-allowed' : 'pointer',
+        opacity: saveDisabled ? 0.4 : 1,
         outlineOffset: 2,
       }
       const menuStyle = {
@@ -682,6 +786,26 @@ window.__ModuleLoader__.load({
         lineHeight: '17px',
         fontWeight: 500,
       }
+      const searchStyle = {
+        width: 'calc(100% - 4px)',
+        boxSizing: 'border-box',
+        height: 32,
+        padding: '0 8px',
+        margin: '2px 2px 4px',
+        borderRadius: 'var(--dsw-radius-sm, 8px)',
+        border: '0.5px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-module-platform)',
+        color: 'var(--dsw-alias-label-primary)',
+        fontSize: 13,
+        lineHeight: '20px',
+        outline: 'none',
+      }
+      const emptyStyle = {
+        padding: '6px 8px',
+        color: 'var(--dsw-alias-label-secondary)',
+        fontSize: 13,
+        lineHeight: '20px',
+      }
       const checkGlyph = h(
         'svg',
         { width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', strokeWidth: 1 },
@@ -706,9 +830,14 @@ window.__ModuleLoader__.load({
                 ref: triggerRef,
                 type: 'button',
                 'data-model-trigger': '',
+                disabled: isLoading,
                 'aria-haspopup': 'menu',
                 'aria-expanded': menuOpen ? 'true' : 'false',
-                onClick: () => setMenuOpen((open) => !open),
+                onClick: () =>
+                  setMenuOpen((open) => {
+                    if (open) setQuery('')
+                    return !open
+                  }),
                 onMouseEnter: () => setHover('trigger'),
                 onMouseLeave: () => setHover((current) => (current === 'trigger' ? null : current)),
                 style: triggerStyle,
@@ -724,22 +853,36 @@ window.__ModuleLoader__.load({
               ? h(
                   'div',
                   { ref: menuRef, role: 'menu', 'data-model-menu': '', onKeyDown: onMenuKeyDown, style: menuStyle },
+                  catalog.status === 'ready' && totalModels > 0
+                    ? h('input', {
+                        ref: searchRef,
+                        type: 'text',
+                        'data-model-search': '',
+                        value: query,
+                        placeholder: searchPlaceholder,
+                        'aria-label': searchPlaceholder,
+                        onChange: (event) => setQuery(event.target.value),
+                        style: searchStyle,
+                      })
+                    : null,
                   // First row: follow the conversation model (value null).
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      role: 'menuitemradio',
-                      'aria-checked': selected === null ? 'true' : 'false',
-                      'data-model-row': '',
-                      onClick: () => pick(null),
-                      onMouseEnter: () => setHover('row:follow'),
-                      onMouseLeave: () => setHover((current) => (current === 'row:follow' ? null : current)),
-                      style: rowStyle('follow'),
-                    },
-                    h('span', null, followLabel),
-                    selected === null ? checkGlyph : null,
-                  ),
+                  showFollow
+                    ? h(
+                        'button',
+                        {
+                          type: 'button',
+                          role: 'menuitemradio',
+                          'aria-checked': selected === null ? 'true' : 'false',
+                          'data-model-row': '',
+                          onClick: () => pick(null),
+                          onMouseEnter: () => setHover('row:follow'),
+                          onMouseLeave: () => setHover((current) => (current === 'row:follow' ? null : current)),
+                          style: rowStyle('follow'),
+                        },
+                        h('span', null, followLabel),
+                        selected === null ? checkGlyph : null,
+                      )
+                    : null,
                   catalog.status === 'error'
                     ? h(
                         'button',
@@ -749,6 +892,7 @@ window.__ModuleLoader__.load({
                           'data-model-row': '',
                           onClick: () => {
                             setMenuOpen(false)
+                            setQuery('')
                             loadCatalog()
                           },
                           onMouseEnter: () => setHover('row:reload'),
@@ -757,34 +901,36 @@ window.__ModuleLoader__.load({
                         },
                         h('span', null, reloadLabel),
                       )
-                    : catalog.groups.map((group) =>
-                        h(
-                          'div',
-                          { key: group.id, role: 'group', 'aria-label': group.name },
-                          h('div', { style: headerStyle }, group.name),
-                          (group.models ?? []).map((model) => {
-                            const key = `${group.id}/${model.id}`
-                            const checked =
-                              selected !== null && selected.provider === group.id && selected.model === model.id
-                            return h(
-                              'button',
-                              {
-                                key,
-                                type: 'button',
-                                role: 'menuitemradio',
-                                'aria-checked': checked ? 'true' : 'false',
-                                'data-model-row': '',
-                                onClick: () => pick({ provider: group.id, model: model.id }),
-                                onMouseEnter: () => setHover(`row:${key}`),
-                                onMouseLeave: () => setHover((current) => (current === `row:${key}` ? null : current)),
-                                style: rowStyle(key),
-                              },
-                              h('span', null, `${group.name} / ${model.name}`),
-                              checked ? checkGlyph : null,
-                            )
-                          }),
+                    : filteredGroups.length === 0 && !showFollow
+                      ? h('div', { 'data-model-empty': '', style: emptyStyle }, noMatchLabel)
+                      : filteredGroups.map((group) =>
+                          h(
+                            'div',
+                            { key: group.id, role: 'group', 'aria-label': group.name },
+                            h('div', { style: headerStyle }, group.name),
+                            (group.models ?? []).map((model) => {
+                              const key = `${group.id}/${model.id}`
+                              const checked =
+                                selected !== null && selected.provider === group.id && selected.model === model.id
+                              return h(
+                                'button',
+                                {
+                                  key,
+                                  type: 'button',
+                                  role: 'menuitemradio',
+                                  'aria-checked': checked ? 'true' : 'false',
+                                  'data-model-row': '',
+                                  onClick: () => pick({ provider: group.id, model: model.id }),
+                                  onMouseEnter: () => setHover(`row:${key}`),
+                                  onMouseLeave: () => setHover((current) => (current === `row:${key}` ? null : current)),
+                                  style: rowStyle(key),
+                                },
+                                h('span', null, `${group.name} / ${model.name}`),
+                                checked ? checkGlyph : null,
+                              )
+                            }),
+                          ),
                         ),
-                      ),
                 )
               : null,
           ),
@@ -793,7 +939,7 @@ window.__ModuleLoader__.load({
             {
               type: 'button',
               'data-model-save': '',
-              disabled: saveState === 'saving',
+              disabled: saveDisabled,
               onClick: save,
               onMouseEnter: () => setHover('save'),
               onMouseLeave: () => setHover((current) => (current === 'save' ? null : current)),
@@ -848,7 +994,7 @@ window.__ModuleLoader__.load({
               // — the composer's own machine posts notices through the same
               // store, and those are not ours to clear.
               const noticeTimers = new Map()
-              return ctx.slots.register(
+              const disposeSlot = ctx.slots.register(
                 {
                   name: 'conversation.input.right',
                   id: 'polish',
@@ -887,6 +1033,11 @@ window.__ModuleLoader__.load({
                 },
                 PolishIcon,
               )
+              return () => {
+                disposeSlot?.()
+                for (const timer of noticeTimers.values()) clearTimeout(timer)
+                noticeTimers.clear()
+              }
             }),
             // The detail-page model picker. `plugins.bundle.config` is a KEYED
             // slot: the owner dispatches `entryKey` = `pkg.name`, so `key` is
