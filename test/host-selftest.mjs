@@ -131,16 +131,20 @@ function postRoute(route, path, payload) {
   )
 }
 
-/** A config editor stub: applies `edit` to the raw config and the live ref. */
+/** A config editor stub: validates through Config and commits into the live ref, matching Cordis. */
 function makeEditor() {
   const entry = { id: 'dsh-chat-polish' }
   const edits = []
   let raw = {}
-  const ref = makeVolatile(null)
+  const initial = Config['~standard'].validate(raw)
+  assert.equal(initial.issues, undefined)
+  const ref = initial.value.polishModel
   const editor = {
     async edit(_entry, change) {
       raw = change({ ...raw })
-      ref[VOLATILE_WRITE](raw.polishModel ?? null)
+      const candidate = Config['~standard'].validate(raw)
+      if (candidate.issues) throw new Error(candidate.issues.map((i) => i.message).join('; '))
+      ref[VOLATILE_WRITE](candidate.value.polishModel.get())
       edits.push({ ...raw })
     },
   }
@@ -702,11 +706,44 @@ describe('polish model picker', () => {
     const field = Config.dict.polishModel
     assert.equal(field.meta.volatile, true)
     assert.equal(field.meta.default, null)
-    const validated = Config['~standard'].validate({})
-    assert.equal(validated.issues, undefined)
-    assert.equal(typeof validated.value.polishModel.get, 'function')
+    const first = Config['~standard'].validate({})
+    assert.equal(first.issues, undefined)
+    assert.equal(typeof first.value.polishModel.get, 'function')
+    assert.equal(first.value.polishModel.get(), null)
+
+    const second = Config['~standard'].validate({
+      polishModel: { provider: ' q ', model: ' zoom ' },
+    })
+    assert.equal(second.issues, undefined)
+    assert.deepEqual(second.value.polishModel.get(), { provider: 'q', model: 'zoom' })
+    assert.ok(Object.isFrozen(second.value.polishModel.get()))
+    assert.notEqual(first.value.polishModel, second.value.polishModel)
+
+    first.value.polishModel[VOLATILE_WRITE](second.value.polishModel.get())
+    assert.deepEqual(first.value.polishModel.get(), { provider: 'q', model: 'zoom' })
+
     const bad = Config['~standard'].validate({ polishModel: { provider: '' } })
     assert.ok(bad.issues.length > 0)
+  })
+
+  it('uses a pre-configured polishModel from Config validation immediately on boot', async () => {
+    const model = fakeModel()
+    const validated = Config['~standard'].validate({
+      polishModel: { provider: 'q', model: 'zoom' },
+    })
+    assert.equal(validated.issues, undefined)
+    const app = await boot({ model, config: validated.value })
+    const catalog = await postRoute(app.route('.catalog'), '/api/dsh-chat-polish.catalog', {})
+    assert.deepEqual(catalog.body.saved, { provider: 'q', model: 'zoom' })
+    const { status } = await postPolish(app.polishRoute(), {
+      text: '帮我看看这个',
+      selection: { provider: 'p', model: 'm', effort: 'on' },
+    })
+    assert.equal(status, 200)
+    assert.equal(model.calls.length, 1)
+    assert.equal(model.calls[0].provider, 'q')
+    assert.equal(model.calls[0].model, 'zoom')
+    app.teardown()
   })
 
   it('turns off the generated settings form when Settings is present', async () => {

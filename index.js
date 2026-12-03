@@ -70,15 +70,16 @@ function volatileSnapshot(value, ancestors = new Set()) {
   }
 }
 
-/** The one live `polishModel` reference; the Loader writes updates into it. */
-const polishModelRef = Object.freeze({
-  get: () => polishModelCurrent,
-  [VOLATILE_WRITE]: (value) => {
-    polishModelCurrent = volatileSnapshot(value)
-  },
-})
-
-let polishModelCurrent = volatileSnapshot(undefined)
+/** Create a detached volatile reference holding an immutable snapshot. */
+function createVolatile(value) {
+  let current = volatileSnapshot(value)
+  return Object.freeze({
+    get: () => current,
+    [VOLATILE_WRITE]: (next) => {
+      current = volatileSnapshot(next)
+    },
+  })
+}
 
 function validatePolishModel(value) {
   if (value === undefined || value === null) return null
@@ -118,10 +119,10 @@ export const Config = {
           throw new TypeError('plugin config must be an object')
         }
         const picked = value?.polishModel === undefined ? null : value.polishModel
-        // The normalized value rides the ONE stable reference, so the Loader's
-        // volatile commit finds it and updates it in place.
-        validatePolishModel(picked)
-        return { value: { polishModel: polishModelRef } }
+        // Return a fresh volatile reference initialized with the normalized
+        // value so startup resolution and live volatile commits both see it.
+        const normalized = validatePolishModel(picked)
+        return { value: { polishModel: createVolatile(normalized) } }
       } catch (error) {
         return { issues: [{ message: error.message }] }
       }
