@@ -1,9 +1,13 @@
 {
   "name": "dsh-chat-polish",
-  "version": "2.0.0",
-  "private": true,
+  "version": "0.1.0",
   "description": "Polish the chat draft in place from a sparkle chip in the composer, with the model picking the layer for each draft.",
   "license": "MIT",
+  "author": "KeyboardPrince",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KeyboardPrince/dsh-chat-polish.git"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",
