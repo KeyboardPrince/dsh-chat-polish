@@ -14,7 +14,7 @@ DeepSeek Harness 插件：**在聊天输入框里加一个星形润色按钮**�
 
 ## 安装
 
-需要 DeepSeek Harness `>=0.2.1-rc.2 <0.3.0-0`（在 `package.json#engines.dsh` 中声明）、Node.js 18+。三种装法任选。
+需要 DeepSeek Harness `>=0.2.1-rc.2 <0.4.0-0`（在 `package.json#engines.dsh` 中声明）、Node.js 18+。三种装法任选。
 
 ### 方式一：npm 包名（推荐）
 
@@ -76,7 +76,7 @@ dsh plugin --profile <你的 profile 名> add ./dsh-chat-polish
 
 ## 兼容性
 
-`package.json` 里的 `engines.dsh`（`>=0.2.1-rc.2 <0.3.0-0`）是唯一的兼容性声明，Harness 直接读取它。声明之后再写 DSH `peerDependencies` 会被忽略，请勿重复添加。
+`package.json` 里的 `engines.dsh`（`>=0.2.1-rc.2 <0.4.0-0`）是唯一的兼容性声明，Harness 直接读取它。声明之后再写 DSH `peerDependencies` 会被忽略，请勿重复添加。
 
 本插件**不注册任何 `systemPrompt` 段**，不依赖任何 `@deepseek-ai/*` 包，也只硬依赖 `connection` 一个服务——这是它能独立装卸的原因。
 

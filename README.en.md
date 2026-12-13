@@ -14,7 +14,7 @@ No menu and no settings by default — one click first classifies the draft with
 
 ## Install
 
-Requires DeepSeek Harness `>=0.2.1-rc.2 <0.3.0-0` (declared in `package.json#engines.dsh`) and Node.js 18+. Choose any of the three methods below.
+Requires DeepSeek Harness `>=0.2.1-rc.2 <0.4.0-0` (declared in `package.json#engines.dsh`) and Node.js 18+. Choose any of the three methods below.
 
 ### Option 1: npm package (recommended)
 
@@ -76,7 +76,7 @@ Type any text in the chat composer: a sparkle polish icon appears next to the mo
 
 ## Compatibility
 
-`engines.dsh` in `package.json` (`>=0.2.1-rc.2 <0.3.0-0`) is the only compatibility declaration, and the Harness reads it directly. Once `engines.dsh` is declared, DSH `peerDependencies` are ignored for compatibility, so do not add a second copy of the rule.
+`engines.dsh` in `package.json` (`>=0.2.1-rc.2 <0.4.0-0`) is the only compatibility declaration, and the Harness reads it directly. Once `engines.dsh` is declared, DSH `peerDependencies` are ignored for compatibility, so do not add a second copy of the rule.
 
 This plugin registers **no `systemPrompt` section**, imports no `@deepseek-ai/*` package, and hard-depends on **`connection`** alone — that is what makes it independently installable and removable.
 
