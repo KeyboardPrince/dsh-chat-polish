@@ -139,7 +139,7 @@ const POLISH_ROUTE = '/api/dsh-chat-polish.polish'
  * Cap on a draft this route will polish. A polish rewrites the whole draft in
  * one shot, and a huge paste would cost a slow, expensive model round trip for
  * a button that promises a quick touch-up. Counted in Unicode code points, the
- * same {@link characterCount} the client uses, so the button never sends a body
+ * same {@link exceedsCharLimit} the client uses, so the button never sends a body
  * the route would reject.
  */
 const MAX_POLISH_CHARS = 8000
@@ -340,50 +340,54 @@ const EMPTY_EFFORT_TTL_MS = 600_000
 const MAX_EMPTY_EFFORT_ENTRIES = 64
 const CAPABILITIES_TTL_MS = 300_000
 const MAX_CAPABILITIES_ENTRIES = 64
-const MAX_CACHE_ENTRIES = 32
+const MAX_POLISH_CACHE_ENTRIES = 32
 const POLISH_CACHE_TTL_MS = 1_800_000
 
-function getCachedPolish(cache, key, now = Date.now()) {
-  const entry = cache.get(key)
+function modelCacheKey(provider, model) {
+  return `${provider}\0${model}`
+}
+
+function readTtlEntry(map, key) {
+  const entry = map?.get(key)
   if (entry === undefined) return null
-  if (now >= entry.expiresAt) {
-    cache.delete(key)
+  if (Date.now() >= entry.expiresAt) {
+    map.delete(key)
     return null
   }
+  return entry
+}
+
+function writeBoundedTtlEntry(map, key, entry, maxEntries) {
+  const now = Date.now()
+  for (const [k, existing] of map) {
+    if (now >= existing.expiresAt) map.delete(k)
+  }
+  if (map.has(key)) {
+    map.delete(key)
+  } else if (map.size >= maxEntries) {
+    map.delete(map.keys().next().value)
+  }
+  map.set(key, entry)
+}
+
+function getCachedPolish(cache, key) {
+  const entry = readTtlEntry(cache, key)
+  if (entry === null) return null
   cache.delete(key)
   cache.set(key, entry)
   return entry.text
 }
 
-function setCachedPolish(cache, key, text, now = Date.now()) {
-  if (cache.has(key)) {
-    cache.delete(key)
-  } else if (cache.size >= MAX_CACHE_ENTRIES) {
-    cache.delete(cache.keys().next().value)
-  }
-  cache.set(key, { text, expiresAt: now + POLISH_CACHE_TTL_MS })
+function setCachedPolish(cache, key, text) {
+  writeBoundedTtlEntry(cache, key, { text, expiresAt: Date.now() + POLISH_CACHE_TTL_MS }, MAX_POLISH_CACHE_ENTRIES)
 }
 
-function isEffortBypassed(map, key, now = Date.now()) {
-  const expiresAt = map.get(key)
-  if (expiresAt === undefined) return false
-  if (now >= expiresAt) {
-    map.delete(key)
-    return false
-  }
-  return true
+function isEffortBypassed(map, key) {
+  return readTtlEntry(map, key) !== null
 }
 
-function markEffortEmpty(map, key, now = Date.now()) {
-  for (const [k, exp] of map) {
-    if (now >= exp) map.delete(k)
-  }
-  if (map.has(key)) {
-    map.delete(key)
-  } else if (map.size >= MAX_EMPTY_EFFORT_ENTRIES) {
-    map.delete(map.keys().next().value)
-  }
-  map.set(key, now + EMPTY_EFFORT_TTL_MS)
+function markEffortEmpty(map, key) {
+  writeBoundedTtlEntry(map, key, { expiresAt: Date.now() + EMPTY_EFFORT_TTL_MS }, MAX_EMPTY_EFFORT_ENTRIES)
 }
 
 /** Normalize a saved `polishModel` into exactly `null | {provider, model}`. */
@@ -444,6 +448,17 @@ async function modelCatalog(llmCtx) {
   return groups.filter((group) => group !== null)
 }
 
+function emptyCapabilities() {
+  return {
+    efforts: [],
+    defaultEffort: null,
+    offEffort: undefined,
+    preferredEffort: undefined,
+    maxTokens: undefined,
+    ok: false,
+  }
+}
+
 /**
  * Read a model's reasoning capabilities and output cap in one `resolveModelInfo`
  * call. Best-effort by design: failing to read metadata must not block a polish.
@@ -455,27 +470,9 @@ async function modelCatalog(llmCtx) {
  */
 async function resolveModelCapabilities(llmCtx, provider, model) {
   try {
-    if (typeof llmCtx.llm.resolveModelInfo !== 'function') {
-      return {
-        efforts: [],
-        defaultEffort: null,
-        offEffort: undefined,
-        preferredEffort: undefined,
-        maxTokens: undefined,
-        ok: false,
-      }
-    }
+    if (typeof llmCtx.llm.resolveModelInfo !== 'function') return emptyCapabilities()
     const info = await llmCtx.llm.resolveModelInfo(provider, model)
-    if (info === null || typeof info !== 'object') {
-      return {
-        efforts: [],
-        defaultEffort: null,
-        offEffort: undefined,
-        preferredEffort: undefined,
-        maxTokens: undefined,
-        ok: false,
-      }
-    }
+    if (info === null || typeof info !== 'object') return emptyCapabilities()
     const reasoning = info.reasoning
     const efforts = Array.isArray(reasoning?.efforts)
       ? reasoning.efforts
@@ -496,46 +493,25 @@ async function resolveModelCapabilities(llmCtx, provider, model) {
         : undefined
     return { efforts, defaultEffort, offEffort, preferredEffort, maxTokens, ok: true }
   } catch {
-    return {
-      efforts: [],
-      defaultEffort: null,
-      offEffort: undefined,
-      preferredEffort: undefined,
-      maxTokens: undefined,
-      ok: false,
-    }
+    return emptyCapabilities()
   }
 }
 
-function readCachedCapabilities(cache, key, now = Date.now()) {
-  const entry = cache?.get(key)
-  if (entry === undefined) return null
-  if (now >= entry.expiresAt) {
-    cache.delete(key)
-    return null
-  }
-  return entry.value
+function readCachedCapabilities(cache, key) {
+  return readTtlEntry(cache, key)?.value ?? null
 }
 
-function writeCachedCapabilities(cache, key, value, now = Date.now()) {
+function writeCachedCapabilities(cache, key, value) {
   if (!cache || !value?.ok) return
-  for (const [k, entry] of cache) {
-    if (now >= entry.expiresAt) cache.delete(k)
-  }
-  if (cache.has(key)) {
-    cache.delete(key)
-  } else if (cache.size >= MAX_CAPABILITIES_ENTRIES) {
-    cache.delete(cache.keys().next().value)
-  }
-  cache.set(key, { value, expiresAt: now + CAPABILITIES_TTL_MS })
+  writeBoundedTtlEntry(cache, key, { value, expiresAt: Date.now() + CAPABILITIES_TTL_MS }, MAX_CAPABILITIES_ENTRIES)
 }
 
-async function getCachedCapabilities(llmCtx, provider, model, cache, now = Date.now()) {
-  const key = `${provider}\0${model}`
-  const cached = readCachedCapabilities(cache, key, now)
+async function getCachedCapabilities(llmCtx, provider, model, cache) {
+  const key = modelCacheKey(provider, model)
+  const cached = readCachedCapabilities(cache, key)
   if (cached !== null) return cached
   const caps = await resolveModelCapabilities(llmCtx, provider, model)
-  if (caps.ok) writeCachedCapabilities(cache, key, caps, now)
+  if (caps.ok) writeCachedCapabilities(cache, key, caps)
   return caps
 }
 
@@ -785,8 +761,10 @@ export function polishClassifyPrompt() {
  * @param {string} text
  * @returns {'conservative' | 'standard' | 'expand' | null}
  */
+const LAYER_RE = /\b(CONSERVATIVE|STANDARD|EXPAND)\b/i
+
 function parseLayer(text) {
-  const match = String(text).match(/\b(CONSERVATIVE|STANDARD|EXPAND)\b/i)
+  const match = String(text).match(LAYER_RE)
   return match ? match[1].toLowerCase() : null
 }
 
@@ -907,7 +885,7 @@ async function classifyDraftLayer(
     signal,
     remaining,
     (t) => {
-      const match = t.match(/\b(CONSERVATIVE|STANDARD|EXPAND)\b/i)
+      const match = t.match(LAYER_RE)
       return match !== null && t.slice(match.index + match[0].length).trim().length > 0
     },
   )
@@ -1241,6 +1219,13 @@ function polishChatWrapper(original, polished) {
  * @param {{ text: string, selection: { provider: string, model: string, effort: string | null } | null, attachments: boolean, polishModel: { provider: string, model: string } | null }} input
  * @returns {Promise<string>} the polished draft
  */
+function modelUnavailableError(polishModel) {
+  return failed(
+    `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
+    'model-unavailable',
+  )
+}
+
 async function polishDraft(
   llmCtx,
   {
@@ -1268,10 +1253,7 @@ async function polishDraft(
   if (polishModel !== null) {
     const providers = llmCtx.llm.listProviders() ?? []
     if (!providers.some((entry) => entry?.id === polishModel.provider)) {
-      throw failed(
-        `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
-        'model-unavailable',
-      )
+      throw modelUnavailableError(polishModel)
     }
   }
 
@@ -1284,10 +1266,7 @@ async function polishDraft(
     const cachedText = getCachedPolish(polishCache, cacheKey)
     if (cachedText !== null) {
       if (polishModel !== null && !(await isModelListed(llmCtx, polishModel.provider, polishModel.model))) {
-        throw failed(
-          `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
-          'model-unavailable',
-        )
+        throw modelUnavailableError(polishModel)
       }
       return cachedText
     }
@@ -1295,14 +1274,11 @@ async function polishDraft(
 
   let capabilities = null
   if (polishModel !== null) {
-    const pinnedKey = `${polishModel.provider}\0${polishModel.model}`
+    const pinnedKey = modelCacheKey(polishModel.provider, polishModel.model)
     const cachedPinned = readCachedCapabilities(capabilitiesCache, pinnedKey)
     if (cachedPinned !== null) {
       if (!(await isModelListed(llmCtx, polishModel.provider, polishModel.model))) {
-        throw failed(
-          `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
-          'model-unavailable',
-        )
+        throw modelUnavailableError(polishModel)
       }
       capabilities = cachedPinned
     } else {
@@ -1310,12 +1286,7 @@ async function polishDraft(
         isModelListed(llmCtx, polishModel.provider, polishModel.model),
         resolveModelCapabilities(llmCtx, polishModel.provider, polishModel.model),
       ])
-      if (!listed) {
-        throw failed(
-          `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
-          'model-unavailable',
-        )
-      }
+      if (!listed) throw modelUnavailableError(polishModel)
       if (resolved.ok) writeCachedCapabilities(capabilitiesCache, pinnedKey, resolved)
       capabilities = resolved
     }
@@ -1373,7 +1344,7 @@ async function polishDraft(
     })
   } catch (error) {
     if ((error?.code === 'unavailable' || error?.code === 'timeout') && !signal?.aborted) {
-      capabilitiesCache?.delete(`${provider}\0${model}`)
+      capabilitiesCache?.delete(modelCacheKey(provider, model))
     }
     throw error
   }
@@ -1415,13 +1386,14 @@ export function apply(ctx, config, options = {}) {
   const emptyEffortRoutes = new Map()
   const capabilitiesCache = new Map()
   const polishCache = new Map()
+  const clearCaches = () => {
+    emptyEffortRoutes.clear()
+    capabilitiesCache.clear()
+    polishCache.clear()
+  }
 
   if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => {
-      emptyEffortRoutes.clear()
-      capabilitiesCache.clear()
-      polishCache.clear()
-    }, 'dsh-chat-polish: caches')
+    ctx.effect(() => clearCaches, 'dsh-chat-polish: caches')
   }
 
   /**
@@ -1439,9 +1411,7 @@ export function apply(ctx, config, options = {}) {
   if (typeof ctx.inject === 'function') {
     ctx.inject(['llm', 'agentDefaultModel'], (llmCtx) => {
       modelServices = llmCtx
-      emptyEffortRoutes.clear()
-      capabilitiesCache.clear()
-      polishCache.clear()
+      clearCaches()
     })
     // The picker page on the plugin's detail sheet is the only editor for
     // `polishModel`; the generated settings form would duplicate it. Tell the
@@ -1549,9 +1519,7 @@ export function apply(ctx, config, options = {}) {
           throw failed('configuration cannot be saved in this profile', 'unavailable')
         }
         await editor.edit(entry, (current) => ({ ...current, polishModel: next }))
-        emptyEffortRoutes.clear()
-        capabilitiesCache.clear()
-        polishCache.clear()
+        clearCaches()
         return json({ ok: true, saved: savedPolishModel() })
       }),
   })
