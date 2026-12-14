@@ -10,9 +10,10 @@
  * HTTP 层不在本轮测试范围（test/host-selftest.mjs 的 55 个用例已钉死），
  * 本床只把假模型换成 profile 自己的网关，其余全是真代码。
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync, writeFileSync, appendFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { apply } from '../index.js'
+import { apply, polishClassifyPrompt } from '../index.js'
 
 const GATEWAY = 'http://127.0.0.1:3425/v1/chat/completions'
 const PROVIDER = 'magpie'
@@ -21,12 +22,14 @@ const REPEATS = 3
 const CONCURRENCY = 4
 const DIR = fileURLToPath(new URL('../.scratch/tier-eval/', import.meta.url))
 const CORPUS = JSON.parse(readFileSync(DIR + 'drafts.json', 'utf8'))
+const jobStore = new AsyncLocalStorage()
 
 /** 真模型的 llm 面：一次非流式调用，包成路由认识的 text-delta 块。 */
 function realModel() {
   return {
     llm: {
       async *stream(options) {
+        const callT0 = Date.now()
         const messages = []
         // 路由的 content 是块数组 [{type:'text',text}]（pi-ai 适配器的要求），
         // 打 OpenAI 兼容网关要压平成纯文本。
@@ -46,12 +49,29 @@ function realModel() {
           body: JSON.stringify({
             model: options.model,
             messages,
+            ...(typeof options.temperature === 'number' ? { temperature: options.temperature } : {}),
+            ...(options.reasoningEffort !== undefined ? { reasoning_effort: options.reasoningEffort } : {}),
             ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
           }),
           signal: options.signal ?? undefined,
         })
         if (!res.ok) throw new Error(`gateway ${res.status}: ${(await res.text()).slice(0, 300)}`)
         const data = await res.json()
+        const callMs = Date.now() - callT0
+        const telemetry = jobStore.getStore()
+        if (telemetry) {
+          telemetry.llmCalls += 1
+          if (options.system === polishClassifyPrompt()) {
+            telemetry.step1Ms += callMs
+            telemetry.fastPath = false
+          } else {
+            telemetry.step2Ms += callMs
+          }
+          if (data.usage) {
+            telemetry.promptTokens += data.usage.prompt_tokens ?? 0
+            telemetry.cachedTokens += data.usage.prompt_tokens_details?.cached_tokens ?? 0
+          }
+        }
         yield { type: 'text-delta', index: 0, text: data.choices?.[0]?.message?.content ?? '' }
       },
       async resolveModelInfo() {
@@ -103,21 +123,40 @@ async function run() {
   const jobs = []
   for (const d of CORPUS.drafts) for (let rep = 1; rep <= REPEATS; rep++) jobs.push({ d, rep })
   let done = 0
+  const allRecords = []
   async function one({ d, rep }) {
-    const t0 = Date.now()
-    let record
-    try {
-      const res = await postPolish(polish, { text: d.text, selection: { provider: PROVIDER, model: MODEL } })
-      const body = await res.json()
-      record = body.ok
-        ? { id: d.id, cat: d.cat, expect: d.expect, rep, status: 'ok', text: body.text, ms: Date.now() - t0 }
-        : { id: d.id, cat: d.cat, expect: d.expect, rep, status: 'error', code: body.code, message: body.message, ms: Date.now() - t0 }
-    } catch (error) {
-      record = { id: d.id, cat: d.cat, expect: d.expect, rep, status: 'crash', message: String(error?.message ?? error), ms: Date.now() - t0 }
-    }
-    appendFileSync(DIR + 'results.jsonl', JSON.stringify(record) + '\n')
-    done += 1
-    process.stdout.write(`[${done}/${jobs.length}] ${d.id}#${rep} ${record.status}${record.code ? ':' + record.code : ''}\n`)
+    const telemetry = { llmCalls: 0, step1Ms: 0, step2Ms: 0, fastPath: true, promptTokens: 0, cachedTokens: 0 }
+    await jobStore.run(telemetry, async () => {
+      const t0 = Date.now()
+      let record
+      try {
+        const res = await postPolish(polish, {
+          text: d.text,
+          selection: { provider: PROVIDER, model: MODEL },
+          bypassCache: true,
+        })
+        const body = await res.json()
+        const ms = Date.now() - t0
+        record = body.ok
+          ? { id: d.id, cat: d.cat, expect: d.expect, rep, status: 'ok', text: body.text, ms, ...telemetry }
+          : { id: d.id, cat: d.cat, expect: d.expect, rep, status: 'error', code: body.code, message: body.message, ms, ...telemetry }
+      } catch (error) {
+        record = {
+          id: d.id,
+          cat: d.cat,
+          expect: d.expect,
+          rep,
+          status: 'crash',
+          message: String(error?.message ?? error),
+          ms: Date.now() - t0,
+          ...telemetry,
+        }
+      }
+      allRecords.push(record)
+      appendFileSync(DIR + 'results.jsonl', JSON.stringify(record) + '\n')
+      done += 1
+      process.stdout.write(`[${done}/${jobs.length}] ${d.id}#${rep} ${record.status}${record.code ? ':' + record.code : ''}\n`)
+    })
   }
   const queue = [...jobs]
   await Promise.all(
@@ -125,7 +164,18 @@ async function run() {
       while (queue.length) await one(queue.shift())
     }),
   )
+  const times = allRecords.map((r) => r.ms).sort((a, b) => a - b)
+  const pct = (p) => times[Math.min(times.length - 1, Math.floor((times.length - 1) * p))] ?? 0
+  const avg = (arr) => (arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0)
+  const timeouts = allRecords.filter((r) => r.code === 'timeout').length
+  const fastPaths = allRecords.filter((r) => r.fastPath).length
+  const avgCalls = allRecords.length
+    ? (allRecords.reduce((a, r) => a + r.llmCalls, 0) / allRecords.length).toFixed(2)
+    : '0.00'
   console.log(`done: ${jobs.length} calls -> .scratch/tier-eval/results.jsonl`)
+  console.log(
+    `summary: p50=${pct(0.5)}ms avg=${avg(times)}ms p95=${pct(0.95)}ms timeout=${((timeouts / Math.max(1, allRecords.length)) * 100).toFixed(1)}% avgCalls=${avgCalls} fastPath=${((fastPaths / Math.max(1, allRecords.length)) * 100).toFixed(1)}%`,
+  )
 }
 
 function check() {
