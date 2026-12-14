@@ -29,9 +29,11 @@ import {
   apply,
   computeStep2MaxTokens,
   Config,
+  detectDraftLanguage,
   extractPastedBlocks,
   fastClassifyDraft,
   inject,
+  needsClarifyGate,
   polishBlocks,
   polishClassifyPrompt,
 } from '../index.js'
@@ -355,29 +357,29 @@ describe('polish route', () => {
   it('stacks the blocks the prompt is made of, in order, per layer', () => {
     assert.deepEqual(
       polishBlocks(false, 'conservative').map((block) => block.id),
-      ['core', 'paste', 'layer', 'deai', 'self-check', 'contract'],
+      ['core', 'self-check', 'layer', 'paste', 'deai', 'contract'],
     )
     assert.deepEqual(
       polishBlocks(true, 'conservative').map((block) => block.id),
-      ['core', 'paste', 'layer', 'deai', 'self-check', 'contract'],
+      ['core', 'self-check', 'layer', 'paste', 'deai', 'contract'],
     )
     assert.deepEqual(
       polishBlocks(false, 'standard').map((block) => block.id),
-      ['core', 'paste', 'layer', 'missing', 'deai', 'self-check', 'contract'],
+      ['core', 'self-check', 'layer', 'paste', 'missing', 'deai', 'contract'],
       'standard forbids adding robustness requirements, so no-actions stays on expand only',
     )
     assert.deepEqual(
       polishBlocks(false, 'expand').map((block) => block.id),
-      ['core', 'paste', 'layer', 'missing', 'no-actions', 'deai', 'self-check', 'contract'],
+      ['core', 'self-check', 'layer', 'paste', 'missing', 'no-actions', 'deai', 'contract'],
     )
     assert.deepEqual(
       polishBlocks(true, 'standard').map((block) => block.id),
-      ['core', 'paste', 'layer', 'deai', 'self-check', 'contract'],
+      ['core', 'self-check', 'layer', 'paste', 'deai', 'contract'],
       'an attachment may already answer the clarifying line, so that block is dropped',
     )
     assert.deepEqual(
       polishBlocks(true, 'expand').map((block) => block.id),
-      ['core', 'paste', 'layer', 'no-actions', 'deai', 'self-check', 'contract'],
+      ['core', 'self-check', 'layer', 'paste', 'no-actions', 'deai', 'contract'],
       'expand with attachments drops missing-info while keeping no-actions',
     )
   })
@@ -388,8 +390,15 @@ describe('polish route', () => {
     await postPolish(app.polishRoute(), { text: '写个脚本' })
     assert.equal(
       model.polishCalls()[0].system,
-      polishBlocks(false, 'expand').map((block) => block.text).join('\n\n'),
-      'the system prompt is the stacked blocks for the classified layer and nothing else',
+      polishBlocks(false, 'expand', {
+        allowClarify: true,
+        hasPaste: false,
+        lang: 'zh',
+        shortCommand: true,
+      })
+        .map((block) => block.text)
+        .join('\n\n'),
+      'the system prompt is the stacked blocks for the classified layer with on-demand trimming',
     )
     app.teardown()
   })
@@ -464,7 +473,14 @@ describe('polish route', () => {
       assert.match(model.polishCalls()[0].system, marker)
       assert.equal(
         model.polishCalls()[0].system,
-        polishBlocks(false, expectedLayer).map((b) => b.text).join('\n\n'),
+        polishBlocks(false, expectedLayer, {
+          allowClarify: expectedLayer !== 'conservative',
+          hasPaste: false,
+          lang: 'zh',
+          shortCommand: expectedLayer !== 'conservative',
+        })
+          .map((b) => b.text)
+          .join('\n\n'),
       )
       app.teardown()
     }
@@ -1010,7 +1026,7 @@ describe('polish route', () => {
       },
     })
     const app1 = await boot({ model: cleanModel })
-    const res1 = await postPolish(app1.polishRoute(), { text: '把按钮改成蓝色' })
+    const res1 = await postPolish(app1.polishRoute(), { text: '帮我看看这个报错' })
     assert.equal(res1.status, 200)
     assert.equal(cleanAborted, false, 'clean 1-word reply must close naturally to preserve keep-alive')
     app1.teardown()
@@ -1029,7 +1045,7 @@ describe('polish route', () => {
       },
     })
     const app2 = await boot({ model: ramblingModel })
-    const res2 = await postPolish(app2.polishRoute(), { text: '把按钮改成蓝色' })
+    const res2 = await postPolish(app2.polishRoute(), { text: '帮我看看这个报错' })
     assert.equal(res2.status, 200)
     assert.equal(chunksRead, 2, 'aborts immediately on the first rambling chunk')
     assert.equal(rambleAborted, true)
@@ -1303,6 +1319,114 @@ describe('polish route', () => {
     assert.equal(rCall.reasoningEffort, undefined)
     assert.equal(rCall.maxTokens, undefined, 'must not starve reasoning model with tight maxTokens')
     app2.teardown()
+  })
+
+  it('fast-classifies unambiguous conservative, standard, and expand drafts while abstaining on ambiguous or mixed-intent inputs', () => {
+    for (const d of [
+      '这个报错啥意思',
+      '这个函数为什么返回 undefined？帮我解释下',
+      '你觉得 Rust 和 Go 哪个适合写命令行工具？说说理由',
+      '昨天说的那个分库方案还有没有别的坑？',
+      '今天上线延后了，接口还有点问题，明天再发',
+    ]) {
+      assert.equal(fastClassifyDraft(d, 0), 'conservative', `expect conservative: ${d}`)
+    }
+
+    for (const d of [
+      '把这段 SQL 改成用 JOIN，别用子查询',
+      '把这个 README 翻译成英文',
+      '写个正则提取日志里的时间戳，给我个例子',
+      '把这个按钮改小一点，颜色换成蓝色',
+      '帮我写个脚本批量重命名图片',
+    ]) {
+      assert.equal(fastClassifyDraft(d, 0), 'standard', `expect standard: ${d}`)
+    }
+
+    for (const d of [
+      '写个批量重命名脚本：支持中文文件名，出错跳过继续，最后把没改成功的列出来',
+      '写个爬虫：只抓列表页，失败重试三次，结果存 CSV',
+      '重构这个函数：拆成两个、补上类型，行为不变，性能不能变差',
+      '先跑一遍全量同步，跑完把耗时告诉我',
+      '部署到 staging 验证一下登录流程',
+    ]) {
+      assert.equal(fastClassifyDraft(d, 0), 'expand', `expect expand: ${d}`)
+    }
+
+    for (const d of [
+      '优化一下性能',
+      '这个接口能不能加个限流',
+      '帮我看看这个报错',
+      '把这段日志整理一下，顺便说下为什么会超时？',
+      '我改完跑了一下测试，为什么还是报错？',
+      '删掉多余的日志\n为什么 CI 上第二次构建没有走缓存？',
+      '我只是顺口问下，别动代码\n改完跑一下测试确认没问题',
+      'What is the difference between map and flatMap? Also generate a benchmark script?',
+    ]) {
+      assert.equal(fastClassifyDraft(d, 0), null, `must abstain: ${d}`)
+    }
+  })
+
+  it('deterministically gates POLISH_MISSING_INFO on workspace references and attachments while keeping it for underspecified tasks', () => {
+    assert.equal(needsClarifyGate('优化一下性能', { layer: 'conservative', attachments: false, blockCount: 0 }), false)
+    assert.equal(needsClarifyGate('优化一下性能', { layer: 'standard', attachments: true, blockCount: 0 }), false)
+
+    for (const [text, layer] of [
+      ['把这段 SQL 改成用 JOIN，别用子查询', 'standard'],
+      ['把这个 README 翻译成英文', 'standard'],
+      ['重构这个函数：拆成两个、补上类型，行为不变，性能不能变差', 'expand'],
+      ['给这个 CLI 加 --dry-run，加完跑一遍示例确认输出对', 'expand'],
+      ['改一下这个正则，它漏了带引号的情况：/^[a-z]+$/g', 'standard'],
+      ['日志贴这，帮我找找哪一步卡住了：\n[[DSH_PASTE_0]]', 'standard'],
+    ]) {
+      assert.equal(
+        needsClarifyGate(text, { layer, attachments: false, blockCount: text.includes('DSH_PASTE') ? 1 : 0 }),
+        false,
+        `must gate off: ${text}`,
+      )
+    }
+
+    for (const [text, layer] of [
+      ['优化一下性能', 'standard'],
+      ['帮我写个脚本批量重命名图片', 'standard'],
+      ['帮我给这个接口的错误处理补一下', 'standard'],
+      ['帮我看看这个报错', 'standard'],
+      ['弄一下那个导入的 bug', 'standard'],
+      ['调一下这个参数，调完跑个基准看快没快', 'expand'],
+    ]) {
+      assert.equal(needsClarifyGate(text, { layer, attachments: false, blockCount: 0 }), true, `must gate on: ${text}`)
+    }
+  })
+
+  it('aligns invariant prompt blocks as a shared KV prefix across layers and trims irrelevant blocks on demand', () => {
+    assert.equal(detectDraftLanguage('把这个按钮改小一点，颜色换成蓝色'), 'zh')
+    assert.equal(detectDraftLanguage('Fix the CSV parser and run the tests'), 'en')
+    assert.equal(detectDraftLanguage('Fix this 接口 timeout issue'), 'mixed')
+
+    const cIds = polishBlocks(false, 'conservative', { hasPaste: false, lang: 'zh', shortCommand: true }).map((b) => b.id)
+    const sIds = polishBlocks(false, 'standard', { allowClarify: false, hasPaste: false, lang: 'zh', shortCommand: true }).map((b) => b.id)
+    const eIds = polishBlocks(false, 'expand', { allowClarify: true, hasPaste: true, lang: 'zh', shortCommand: false }).map((b) => b.id)
+
+    assert.deepEqual(cIds.slice(0, 2), ['core', 'self-check'])
+    assert.deepEqual(sIds.slice(0, 2), ['core', 'self-check'])
+    assert.deepEqual(eIds.slice(0, 2), ['core', 'self-check'])
+    assert.equal(cIds[cIds.length - 1], 'contract')
+    assert.equal(sIds[sIds.length - 1], 'contract')
+    assert.equal(eIds[eIds.length - 1], 'contract')
+
+    assert.ok(!cIds.includes('paste'))
+    assert.ok(!sIds.includes('missing'))
+    assert.ok(eIds.includes('paste'))
+    assert.ok(eIds.includes('missing'))
+    assert.ok(eIds.includes('no-actions'))
+
+    const zhShort = polishBlocks(false, 'standard', { allowClarify: false, hasPaste: false, lang: 'zh', shortCommand: true })
+    const zhText = zhShort.map((b) => b.text).join('\n\n')
+    assert.ok(zhText.length < 2400, `expected trimmed prompt < 2400 chars, got ${zhText.length}`)
+
+    const enProse = polishBlocks(false, 'conservative', { hasPaste: false, lang: 'en', shortCommand: false })
+    const enText = enProse.map((b) => b.text).join('\n\n')
+    assert.ok(enText.includes('delve, seamlessly, leverage'))
+    assert.ok(!enText.includes('赋能'))
   })
 })
 

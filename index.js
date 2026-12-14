@@ -912,14 +912,16 @@ const POLISH_PASTE_RULE =
  */
 const POLISH_CLASSIFY_SYSTEM = [
   'You classify a user\'s chat draft into exactly one polish layer using the sequential decision tree below. Stop at the first rule that matches:',
-  '1. Does the draft need no work/changes produced — i.e. prose written for a human, a genuine question asking for an answer/explanation/advice, or a read-only inquiry? (Polite work requests with a question mark like "能帮我改成 30 秒吗？" are tasks, NOT questions — skip to step 2.) -> CONSERVATIVE',
+  '1. Does the draft need no work/changes produced — i.e. prose written for a human, a genuine question asking for an answer/explanation/advice, or a pure conceptual/status inquiry? (Polite work requests with a question mark like "能帮我改成 30 秒吗？" and feasibility checks asking whether a change can be made like "这个接口能不能加个限流" are tasks, NOT pure questions — skip to step 2.) -> CONSERVATIVE',
   '2. Does the draft ask to write, modify, or fix code, scripts, or config where the result must be run/verified, or where two or more functional/logic constraints are required? -> EXPAND',
-  '3. Otherwise (any other concrete task: single small edit, UI/visual tweak, translation, summary, copywriting, formatting) -> STANDARD',
+  '3. Otherwise (any other concrete task: single small edit, UI/visual tweak, feasibility check, read-only troubleshooting like "帮我看看这个报错", translation, summary, copywriting, formatting) -> STANDARD',
   'If still unsure, choose CONSERVATIVE.',
   'Examples:',
   '- "今天上线延后了，接口还有点问题，明天再发" -> CONSERVATIVE',
   '- "这个报错是什么意思？" -> CONSERVATIVE',
   '- "能帮我把这个超时改成 30 秒吗？" -> STANDARD',
+  '- "这个接口能不能加个限流" -> STANDARD',
+  '- "帮我看看这个报错" -> STANDARD',
   '- "帮我写个周报，包含本周进度和下周计划" -> STANDARD',
   '- "把这个按钮改小一点，颜色换成蓝色" -> STANDARD',
   '- "写个脚本解析 CSV，改完跑下测试" -> EXPAND',
@@ -952,55 +954,123 @@ function parseLayer(text) {
 
 const FAST_PASTE_LINE_RE = /^\[\[DSH_PASTE_[^\]]+\]\]$/
 const FAST_ACTION_VERB_RE =
-  /帮我|帮忙|请|改成|修改|修一下|修下|写一个|写个|加上|加个|实现|优化|重构|整理|翻译|生成|补一下|升级|部署|跑|运行|执行|\b(?:fix|change|add|write|implement|refactor|generate|translate|update|run)\b/i
+  /帮我|帮忙|请|改成|修改|修一下|修下|写一个|写个|加上|加个|实现|优化|重构|整理|翻译|生成|补一下|升级|部署|跑|运行|执行|删掉|删除|\b(?:fix|change|add|write|implement|refactor|generate|translate|update|run)\b/i
+const FAST_WORK_MUTATION_RE =
+  /改成|修改|修一下|修下|写一个|写个|加上|加个|实现|优化|重构|整理|翻译|生成|补一下|升级|部署|跑|运行|执行|删掉|删除|改小|改大|调小|调大|换成|\b(?:fix|change|add|write|implement|refactor|generate|translate|update|run)\b/i
+const FAST_EXPLAIN_FOLLOWUP_RE =
+  /^(?:帮我)?(?:解释|分析|说说)(?:一下|下|理由)?[。.]?$/
+const FAST_PURE_QUESTION_RE =
+  /(?:是什么意思|是啥意思|啥意思|为什么|啥区别|有什么区别|怎么理解|是不是有问题|还有没有|哪个.{0,16}适合)/
+const FAST_HUMAN_NOTICE_RE =
+  /(?:今天|明天|下午|上午|今晚|本周|下周|周[一二三四五六日天]).{0,24}(?:延后|推迟|改到|取消|再发|同步|通知)/
+const FAST_TENTATIVE_RE = /(?<!性)能不能|是否可以|可不可以|能帮我.{0,30}吗|可以帮我.{0,30}吗/
+const FAST_ENG_CONSTRAINTS_RE =
+  /重试|跳过|并发|幂等|分页|类型|性能|行为不变|不能变差|兼容|超时|去重|中文文件名|CSV|JSON/g
 
 /**
- * High-precision deterministic fast-path classifier. Returns `'conservative'`
- * or `'expand'` only when the draft is unambiguous; returns `null` on anything
- * borderline so Step 1 LLM classification decides.
+ * High-precision deterministic 3-tier fast-path classifier. Returns a layer
+ * only when the draft is structurally unambiguous; returns `null` on anything
+ * borderline or mixed-intent so Step 1 LLM classification decides.
  *
  * @param {string} maskedText
  * @param {number} [blockCount]
- * @returns {'conservative' | 'expand' | null}
+ * @returns {'conservative' | 'standard' | 'expand' | null}
  */
 export function fastClassifyDraft(maskedText, blockCount = 0) {
   const lines = String(maskedText)
     .split(/\r\n?|\n/)
     .map((l) => l.trim())
     .filter((l) => l !== '')
-  let trailingPasteCount = 0
+  let strippedPasteCount = 0
+  while (lines.length > 0 && FAST_PASTE_LINE_RE.test(lines[0])) {
+    lines.shift()
+    strippedPasteCount += 1
+  }
   while (lines.length > 0 && FAST_PASTE_LINE_RE.test(lines[lines.length - 1])) {
     lines.pop()
-    trailingPasteCount += 1
+    strippedPasteCount += 1
   }
   const prose = lines.join('\n').trim()
-  if (prose === '' || prose.includes('\n') || /[。.;；?!？！]\s*\S/.test(prose)) return null
+  if (prose === '' || prose.includes('\n') || prose.length > 300) return null
+  if (FAST_TENTATIVE_RE.test(prose)) return null
 
-  if (!FAST_ACTION_VERB_RE.test(prose)) {
-    if (trailingPasteCount === 0) {
+  // Mixed-intent guard: work mutation + questioning in the same draft must abstain.
+  if (
+    FAST_WORK_MUTATION_RE.test(prose) &&
+    (/(?:为什么|顺便说下|顺便问下|是什么意思|是啥意思)/.test(prose) || /\?\s*also\b/i.test(prose))
+  ) {
+    return null
+  }
+
+  // 1. Conservative: pure question (optionally followed by a short explain request), or human status notice.
+  const hasMultipleSentences = /[。.;；?!？！]\s*\S/.test(prose)
+  if (!FAST_WORK_MUTATION_RE.test(prose)) {
+    if (hasMultipleSentences) {
+      const qSplit = prose.match(/^([^?!？！]+[?!？！])\s*(.+)$/)
       if (
-        /(?:是什么意思|是啥意思|为什么|啥区别|有什么区别|怎么理解|是不是有问题)[^\n]{0,40}[?？]$/.test(prose) ||
-        /^(?:what (?:is|are|does)|why (?:is|does|do)|how does)\b.+\?$/i.test(prose)
+        qSplit &&
+        FAST_PURE_QUESTION_RE.test(qSplit[1]) &&
+        FAST_EXPLAIN_FOLLOWUP_RE.test(qSplit[2].trim())
       ) {
         return 'conservative'
       }
-    } else if (blockCount > 0) {
+      return null
+    }
+    if (strippedPasteCount === 0 && !FAST_ACTION_VERB_RE.test(prose)) {
+      if (
+        FAST_PURE_QUESTION_RE.test(prose) ||
+        /^(?:what (?:is|are|does)|why (?:is|does|do)|how does)\b.+\?$/i.test(prose) ||
+        (!/[?？]$/.test(prose) && FAST_HUMAN_NOTICE_RE.test(prose))
+      ) {
+        return 'conservative'
+      }
+    } else if (blockCount > 0 && !FAST_ACTION_VERB_RE.test(prose)) {
       if (/(?:是什么意思|是啥意思|是不是有问题)[?？:：]?$/.test(prose)) {
         return 'conservative'
       }
     }
   }
 
-  if (
-    !/[?？]$/.test(prose) &&
-    !/(?:为什么|是什么意思|是啥意思|吗[？?]?$|报错)/.test(prose) &&
-    (/(?:改完|加完|调完|写完|然后|并|，|,)\s*(?:跑|运行|执行)(?:一下|下|一遍|个)?\s*(?:测试|单测|lint|基准|示例|验证)/.test(
-      prose,
-    ) ||
+  if (hasMultipleSentences) return null
+
+  // 2. Expand: explicit run/verify loop OR structured multi-constraint dev task.
+  if (!/[?？]$/.test(prose) && !/(?:为什么|是什么意思|是啥意思|吗[？?]?$|报错)/.test(prose)) {
+    const hasRunVerify =
+      /(?:改完|加完|调完|写完|然后|并|，|,)\s*(?:跑|运行|执行)(?:一下|下|一遍|个)?\s*(?:测试|单测|lint|基准|示例|验证)/.test(
+        prose,
+      ) ||
       /^(?:跑|运行)(?:一下|下|一遍)\s*(?:测试|单测|lint\b)/.test(prose) ||
-      /\b(?:and\s+)?run\s+(?:the\s+)?(?:tests?|lint|benchmark)\b/i.test(prose))
+      /\b(?:and\s+)?run\s+(?:the\s+)?(?:tests?|lint|benchmark)\b/i.test(prose) ||
+      /^(?:先)?跑一遍.{1,16}(?:跑完|完后|之后)/.test(prose) ||
+      /部署到\s*\S+\s*验证/.test(prose)
+    if (hasRunVerify) return 'expand'
+
+    const colonSpec = prose.match(/^(?:请|帮我)?(?:写个|写一个|重构|实现|开发|做一个)[^：:]{1,20}[：:]\s*(.+)$/)
+    if (colonSpec) {
+      const clauses = colonSpec[1]
+        .split(/[，,、；;]/)
+        .map((c) => c.trim())
+        .filter((c) => c.length > 0)
+      const constraintHits = (colonSpec[1].match(FAST_ENG_CONSTRAINTS_RE) ?? []).length
+      if (clauses.length >= 3 || constraintHits >= 2) return 'expand'
+    }
+  }
+
+  // 3. Standard: single clear non-verification work task (no pasted blocks, no colon-spec ambiguity).
+  if (
+    blockCount === 0 &&
+    !/[?？:：]$/.test(prose) &&
+    !/(?:为什么|是什么意思|是啥意思|周报|帮我看看|优化一下|弄一下)/.test(prose)
   ) {
-    return 'expand'
+    const isSingleClearTask =
+      /把.{1,30}翻译成/.test(prose) ||
+      /把.{1,25}改成.{1,25}/.test(prose) ||
+      /把.{1,20}(?:调小|调大|改小|改大|换成)/.test(prose) ||
+      /把.{1,24}整理成/.test(prose) ||
+      /^(?:请|帮我)?写个(?:正则|脚本)[^：:]{2,30}$/.test(prose)
+    if (isSingleClearTask && (prose.match(/[，,、]/g) ?? []).length <= 1) {
+      return 'standard'
+    }
   }
 
   return null
@@ -1149,6 +1219,87 @@ const POLISH_DEAI = [
  * execute a short numbered check. Three invariants rather than five questions,
  * stated as generation-time constraints suited for non-thinking models.
  */
+const POLISH_DEAI_ZH = [
+  'Strip AI-flavoured writing. Words to look at: 赋能, 至关重要, 深入探讨, 无缝, 闭环, 彰显, 体现, 奠定基础, 不仅…而且, 此外, 综上所述, 总而言之. Shapes that read as machine-written: a vague "not X, but Y"; three-item padding; dashes faking suspense; customer-service padding ("好问题!", "希望这对你有帮助"); "随着…的发展" openings; empty closing wishes.',
+  'A hit does not mean delete: keep it when it carries real information or is a literal engineering term (闭环控制 is fine). When it does need to go, rewrite the whole sentence plainly — a synonym swap is not a rewrite.',
+].join('\n')
+
+const POLISH_DEAI_EN = [
+  'Strip AI-flavoured writing. Words to look at: delve, seamlessly, leverage, tapestry, comprehensive, it\'s worth noting, crucial, robust. Shapes that read as machine-written: a vague "not X, but Y"; three-item padding; dashes faking suspense; a sentence ending in praise; customer-service padding ("Great question!", "Hope this helps!"); empty closing wishes.',
+  'A hit does not mean delete: keep it when it carries real information or is a literal engineering term. When it does need to go, rewrite the whole sentence plainly — a synonym swap is not a rewrite.',
+].join('\n')
+
+const POLISH_DEAI_SHORT =
+  'Write plainly and directly; avoid AI clichés (e.g. 赋能, 至关重要, delve, seamlessly, leverage) and customer-service filler.'
+
+const CLARIFY_WORKSPACE_REF_RE =
+  /这(?:个|段|份|条|处|里)|那(?:个|段)|刚才那个|上面的|当前|\b(?:this\s+(?:file|function|readme|sql|cli|regex|code|button|dialog)|that\s+function)\b/i
+const CLARIFY_EXPLICIT_OP_RE =
+  /翻译成|改成|改小|改大|调小|调大|换成|整理成|加\s*--|\badd\s+--|重构[^：:]{0,12}[：:]|漏了|升到最新/i
+const CLARIFY_PASTE_SPECIFIC_RE =
+  /哪一步|哪一行|为什么|检查|超时|重试|配置|卡住|原因|触发|对比/
+
+/**
+ * Conservative deterministic gate deciding whether Step 2 should carry
+ * `POLISH_MISSING_INFO`. Returns `false` only when the draft clearly does not
+ * need a clarifying line (conservative layer, attachments present, pasted
+ * material with a concrete focus, workspace reference with an explicit action,
+ * or a self-contained specification); defaults to `true` otherwise.
+ *
+ * @param {string} maskedText
+ * @param {{ layer?: 'conservative' | 'standard' | 'expand', attachments?: boolean, blockCount?: number }} [options]
+ * @returns {boolean}
+ */
+export function needsClarifyGate(maskedText, { layer = 'standard', attachments = false, blockCount = 0 } = {}) {
+  if (layer === 'conservative' || attachments === true) return false
+  const prose = String(maskedText)
+    .replace(/\[\[DSH_PASTE(?:_\d+)?_\d+\]\]/g, '')
+    .trim()
+
+  if (blockCount > 0) {
+    return !CLARIFY_PASTE_SPECIFIC_RE.test(prose)
+  }
+
+  // Workspace/context reference paired with a concrete operation needs no clarifying line.
+  if (CLARIFY_WORKSPACE_REF_RE.test(prose) && CLARIFY_EXPLICIT_OP_RE.test(prose)) {
+    return false
+  }
+
+  // Self-contained specification with colon-delimited requirements or concrete run/deploy/regex task.
+  const colonSpec = prose.match(/[：:]\s*(.+)$/)
+  if (colonSpec && colonSpec[1].split(/[，,、；;]/).filter((s) => s.trim() !== '').length >= 2) {
+    return false
+  }
+  if (
+    /写个正则提取/.test(prose) ||
+    ((/^(?:改完|把依赖升到最新|跑一下|先跑一遍|部署到)/.test(prose) ||
+      /(?:改完|加完|写完)跑(?:一下|一遍)\s*(?:测试|单测|lint\b)/.test(prose)) &&
+      !/调一下这个参数/.test(prose))
+  ) {
+    return false
+  }
+
+  return true
+}
+
+/**
+ * Detect primary draft language while ignoring placeholders, URLs, and inline
+ * code so Step 2 can trim irrelevant language-specific de-AI word lists.
+ *
+ * @param {string} text
+ * @returns {'zh' | 'en' | 'mixed'}
+ */
+export function detectDraftLanguage(text) {
+  const cleaned = String(text)
+    .replace(/\[\[DSH_PASTE(?:_\d+)?_\d+\]\]/g, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+  const zhCount = (cleaned.match(/[\u4e00-\u9fff]/g) ?? []).length
+  const enWords = (cleaned.match(/[A-Za-z]{2,}/g) ?? []).length
+  if (zhCount >= 2 && enWords <= Math.max(2, Math.floor(zhCount * 0.25))) return 'zh'
+  if (zhCount === 0 && enWords >= 2) return 'en'
+  return 'mixed'
+}
 const POLISH_SELF_CHECK = [
   'While writing your reply, strictly enforce all three invariants — do not violate them:',
   '1. Every fact, number, name, path, version, condition and negation in the draft survives unchanged.',
@@ -1188,21 +1339,36 @@ const POLISH_OUTPUT_CONTRACT = [
  * @param {'conservative' | 'standard' | 'expand'} [layer] - the classified polish layer.
  * @returns {{ id: string, text: string }[]} the blocks, in order.
  */
-export function polishBlocks(attachments = false, layer = 'standard') {
+export function polishBlocks(attachments = false, layer = 'standard', options = {}) {
   const resolvedLayer = Object.hasOwn(POLISH_LAYER_RULES, layer) ? layer : 'conservative'
+  const allowClarify = options.allowClarify ?? (resolvedLayer !== 'conservative' && attachments !== true)
+  const hasPaste = options.hasPaste ?? true
+  const lang = options.lang ?? 'mixed'
+  const shortCommand = options.shortCommand ?? false
+
+  // Shared KV-cache-friendly prefix: `core` + `self-check` stay identical across all layers.
   const blocks = [
     { id: 'core', text: POLISH_CORE_RULES },
-    { id: 'paste', text: POLISH_PASTE_RULE },
+    { id: 'self-check', text: POLISH_SELF_CHECK },
     { id: 'layer', text: POLISH_LAYER_RULES[resolvedLayer] },
   ]
-  if (resolvedLayer !== 'conservative' && attachments !== true) {
+  if (hasPaste) {
+    blocks.push({ id: 'paste', text: POLISH_PASTE_RULE })
+  }
+  if (resolvedLayer !== 'conservative' && attachments !== true && allowClarify) {
     blocks.push({ id: 'missing', text: POLISH_MISSING_INFO })
   }
   if (resolvedLayer === 'expand') {
     blocks.push({ id: 'no-actions', text: POLISH_NO_ACTIONS })
   }
-  blocks.push({ id: 'deai', text: POLISH_DEAI })
-  blocks.push({ id: 'self-check', text: POLISH_SELF_CHECK })
+  const deaiText = shortCommand
+    ? POLISH_DEAI_SHORT
+    : lang === 'zh'
+      ? POLISH_DEAI_ZH
+      : lang === 'en'
+        ? POLISH_DEAI_EN
+        : POLISH_DEAI
+  blocks.push({ id: 'deai', text: deaiText })
   blocks.push({ id: 'contract', text: POLISH_OUTPUT_CONTRACT })
   return blocks
 }
@@ -1212,10 +1378,11 @@ export function polishBlocks(attachments = false, layer = 'standard') {
  *
  * @param {boolean} [attachments] - whether the draft carries attachments.
  * @param {'conservative' | 'standard' | 'expand'} [layer] - the classified polish layer.
+ * @param {{ allowClarify?: boolean, hasPaste?: boolean, lang?: 'zh' | 'en' | 'mixed', shortCommand?: boolean }} [options]
  * @returns {string} the system prompt to send.
  */
-function polishSystemPrompt(attachments = false, layer = 'standard') {
-  return polishBlocks(attachments, layer).map((block) => block.text).join('\n\n')
+function polishSystemPrompt(attachments = false, layer = 'standard', options = {}) {
+  return polishBlocks(attachments, layer, options).map((block) => block.text).join('\n\n')
 }
 
 /**
@@ -1528,6 +1695,15 @@ async function polishDraft(
         ? `${baseInstruction} Keep every placeholder like ${blocks[0].token} verbatim and in place; do not alter, remove, or invent placeholders.`
         : baseInstruction
 
+    const allowClarify = needsClarifyGate(masked, {
+      layer,
+      attachments: attachments === true,
+      blockCount: blocks.length,
+    })
+    const hasPaste = blocks.length > 0 || /[`/\\]|https?:\/\//.test(masked)
+    const lang = detectDraftLanguage(masked)
+    const shortCommand = layer !== 'conservative' && masked.length <= 120 && !masked.includes('\n')
+
     suggestion = await rewritePrompt(llmCtx, {
       prompt: masked,
       instruction,
@@ -1540,7 +1716,12 @@ async function polishDraft(
       emptyEffortRoutes,
       dynamicMaxTokens: computeStep2MaxTokens(masked.length, layer, capabilities.maxTokens),
       timeoutMs: remaining,
-      system: polishSystemPrompt(attachments === true, layer),
+      system: polishSystemPrompt(attachments === true, layer, {
+        allowClarify,
+        hasPaste,
+        lang,
+        shortCommand,
+      }),
       maxChars: MAX_RESULT_CHARS,
     })
   } catch (error) {
