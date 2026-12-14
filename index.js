@@ -303,7 +303,138 @@ function extractFencedBlocks(text) {
     i += 1
   }
 
+  return { text: out.join('\n'), blocks, prefix }
+}
+
+const STACK_HEADER_RE =
+  /^(?:[A-Za-z_$][\w$.]*(?:Error|Exception|Panic)\b[^\n]*:|Traceback\s+\(most recent call last\):)/
+const STACK_FRAME_RE = /^\s+(?:at\s+\S+|File\s+"[^"]+",\s+line\s+\d+)/
+const SINGLE_STACK_FRAME_RE = /^\s+at\s+\S+\s+\([^)\n]+:\d+(?::\d+)?\)\s*$/
+const LOG_LINE_RE =
+  /^(?:\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+\S|\[?(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL)\]?[\s:\[]|\d{4}-\d{2}-\d{2}\s+[\x20-\x7E]+$)/
+
+function isPastePlaceholderLine(line, prefix) {
+  return line.startsWith(`[[${prefix}_`) && line.endsWith(']]')
+}
+
+/**
+ * Extract fenced code blocks plus unambiguous unfenced stack traces, machine
+ * logs, and standalone multi-line JSON blocks so the model never has to retype
+ * or risk mutating pasted material.
+ *
+ * @param {string} text
+ * @returns {{ text: string, blocks: { token: string, content: string }[] }}
+ */
+export function extractPastedBlocks(text) {
+  const { text: afterFences, blocks, prefix } = extractFencedBlocks(text)
+  const lines = afterFences.split('\n')
+  const out = []
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i]
+    if (isPastePlaceholderLine(line, prefix)) {
+      out.push(line)
+      i += 1
+      continue
+    }
+
+    // 1. Unfenced stack trace: Error/Traceback header followed by >= 1 frame line.
+    if (STACK_HEADER_RE.test(line) && i + 1 < lines.length && STACK_FRAME_RE.test(lines[i + 1])) {
+      let j = i + 1
+      const isTraceback = /^Traceback\s+\(most recent call last\):/.test(line)
+      while (j < lines.length && !isPastePlaceholderLine(lines[j], prefix)) {
+        if (STACK_FRAME_RE.test(lines[j])) {
+          j += 1
+          if (isTraceback && j < lines.length && /^\s+\S/.test(lines[j]) && !STACK_FRAME_RE.test(lines[j])) {
+            j += 1
+          }
+          continue
+        }
+        if (isTraceback && STACK_HEADER_RE.test(lines[j])) {
+          j += 1
+          break
+        }
+        break
+      }
+      const token = `[[${prefix}_${blocks.length}]]`
+      blocks.push({ token, content: lines.slice(i, j).join('\n') })
+      out.push(token)
+      i = j
+      continue
+    }
+
+    // 2. Consecutive >= 2 indented stack frames, or a single unambiguous JS/TS frame line.
+    if (STACK_FRAME_RE.test(line)) {
+      let j = i + 1
+      while (j < lines.length && !isPastePlaceholderLine(lines[j], prefix) && STACK_FRAME_RE.test(lines[j])) {
+        j += 1
+      }
+      if (j - i >= 2 || SINGLE_STACK_FRAME_RE.test(line)) {
+        const token = `[[${prefix}_${blocks.length}]]`
+        blocks.push({ token, content: lines.slice(i, j).join('\n') })
+        out.push(token)
+        i = j
+        continue
+      }
+    }
+
+    // 3. Consecutive >= 2 machine log lines (strict timestamp/level/ASCII-dated).
+    if (LOG_LINE_RE.test(line)) {
+      let j = i + 1
+      while (j < lines.length && !isPastePlaceholderLine(lines[j], prefix) && LOG_LINE_RE.test(lines[j])) {
+        j += 1
+      }
+      if (j - i >= 2) {
+        const token = `[[${prefix}_${blocks.length}]]`
+        blocks.push({ token, content: lines.slice(i, j).join('\n') })
+        out.push(token)
+        i = j
+        continue
+      }
+    }
+
+    // 4. Standalone multi-line JSON object or array block.
+    const trimmed = line.trim()
+    if (trimmed === '{' || trimmed === '[') {
+      const closeChar = trimmed === '{' ? '}' : ']'
+      let matchedEnd = -1
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (isPastePlaceholderLine(lines[j], prefix)) break
+        if (lines[j].trim() === closeChar) {
+          const candidate = lines.slice(i, j + 1).join('\n')
+          try {
+            JSON.parse(candidate)
+            matchedEnd = j
+            break
+          } catch {
+            // Keep scanning for an outer closing brace/bracket.
+          }
+        }
+      }
+      if (matchedEnd !== -1) {
+        const token = `[[${prefix}_${blocks.length}]]`
+        blocks.push({ token, content: lines.slice(i, matchedEnd + 1).join('\n') })
+        out.push(token)
+        i = matchedEnd + 1
+        continue
+      }
+    }
+
+    out.push(line)
+    i += 1
+  }
+
   return { text: out.join('\n'), blocks }
+}
+
+function isPasteOnly(maskedText, blocks) {
+  if (blocks.length === 0) return false
+  let stripped = maskedText
+  for (const { token } of blocks) {
+    stripped = stripped.split(token).join('')
+  }
+  return stripped.trim() === ''
 }
 
 /**
@@ -340,6 +471,8 @@ const EMPTY_EFFORT_TTL_MS = 600_000
 const MAX_EMPTY_EFFORT_ENTRIES = 64
 const CAPABILITIES_TTL_MS = 300_000
 const MAX_CAPABILITIES_ENTRIES = 64
+const LISTED_MODELS_TTL_MS = 60_000
+const MAX_LISTED_MODELS_ENTRIES = 64
 const MAX_POLISH_CACHE_ENTRIES = 32
 const POLISH_CACHE_TTL_MS = 1_800_000
 
@@ -416,6 +549,47 @@ async function isModelListed(llmCtx, provider, model) {
     // route as unlisted so the polish fails as model-unavailable, loudly.
     return false
   }
+}
+
+async function isModelListedCached(llmCtx, provider, model, cache) {
+  const providers = llmCtx.llm.listProviders() ?? []
+  const key = modelCacheKey(provider, model)
+  if (!providers.some((entry) => entry?.id === provider)) {
+    cache?.delete(key)
+    return false
+  }
+  if (cache && readTtlEntry(cache, key) !== null) return true
+  const listed = await isModelListed(llmCtx, provider, model)
+  if (listed && cache) {
+    writeBoundedTtlEntry(
+      cache,
+      key,
+      { expiresAt: Date.now() + LISTED_MODELS_TTL_MS },
+      MAX_LISTED_MODELS_ENTRIES,
+    )
+  }
+  return listed
+}
+
+/**
+ * Compute a safe dynamic output-token ceiling for Step 2 when thinking is
+ * explicitly turned off (`offEffort`). Never applied when a model might spend
+ * tokens on hidden reasoning.
+ *
+ * @param {number} maskedChars
+ * @param {'conservative' | 'standard' | 'expand'} layer
+ * @param {number} [capsMaxTokens]
+ * @returns {number}
+ */
+export function computeStep2MaxTokens(maskedChars, layer = 'standard', capsMaxTokens = undefined) {
+  const chars = Math.max(1, Number.isFinite(maskedChars) ? maskedChars : 1)
+  const budget =
+    layer === 'conservative'
+      ? Math.min(4096, Math.max(256, Math.ceil(chars * 2.5)))
+      : Math.min(8192, Math.max(768, Math.ceil(chars * 4.5)))
+  return typeof capsMaxTokens === 'number' && Number.isSafeInteger(capsMaxTokens) && capsMaxTokens > 0
+    ? Math.min(budget, capsMaxTokens)
+    : budget
 }
 
 /**
@@ -587,6 +761,7 @@ async function rewritePrompt(
     effortBypassed = false,
     effortKey = null,
     emptyEffortRoutes = null,
+    dynamicMaxTokens = undefined,
     timeoutMs = EDIT_TIMEOUT_MS,
   },
 ) {
@@ -603,6 +778,13 @@ async function rewritePrompt(
   const effectiveEffort =
     passedEffectiveEffort !== undefined || effortBypassed ? passedEffectiveEffort : caps.preferredEffort
   const { maxTokens } = caps
+  const thinkingTurnedOff =
+    effectiveEffort !== undefined && effectiveEffort === caps.offEffort && !effortBypassed
+  const firstCallMaxTokens = thinkingTurnedOff
+    ? dynamicMaxTokens
+    : effortBypassed && maxTokens !== undefined
+      ? maxTokens
+      : undefined
   const base = {
     provider,
     model,
@@ -643,13 +825,13 @@ async function rewritePrompt(
     {
       ...base,
       ...(effectiveEffort !== undefined ? { reasoningEffort: effectiveEffort } : {}),
-      ...(effortBypassed && maxTokens !== undefined ? { maxTokens } : {}),
+      ...(firstCallMaxTokens !== undefined ? { maxTokens: firstCallMaxTokens } : {}),
     },
     signal,
     Math.max(1, deadline - Date.now()),
   )
   record(
-    `effort=${effectiveEffort ?? 'channel-default'} maxTokens=${effortBypassed && maxTokens !== undefined ? maxTokens : 'none'}`,
+    `effort=${effectiveEffort ?? 'channel-default'} maxTokens=${firstCallMaxTokens ?? 'none'}`,
     result,
   )
   const firstSanitized = sanitizeSuggestion(result.text, prompt)
@@ -1242,6 +1424,7 @@ async function polishDraft(
     bypassCache = false,
     emptyEffortRoutes = null,
     capabilitiesCache = null,
+    listedModelsCache = null,
     polishCache = null,
     timeoutMs = EDIT_TIMEOUT_MS,
   },
@@ -1259,19 +1442,24 @@ async function polishDraft(
   if (polishModel !== null) {
     const providers = llmCtx.llm.listProviders() ?? []
     if (!providers.some((entry) => entry?.id === polishModel.provider)) {
+      listedModelsCache?.delete(modelCacheKey(polishModel.provider, polishModel.model))
       throw modelUnavailableError(polishModel)
     }
   }
 
+  const normalizedForCache = String(text).replace(/\r\n?/g, '\n').trim()
   const cacheKey = polishCache
     ? createHash('sha256')
-        .update(`${provider}\0${model}\0${attachments === true ? '1' : '0'}\0${text}`)
+        .update(`${provider}\0${model}\0${attachments === true ? '1' : '0'}\0${normalizedForCache}`)
         .digest('hex')
     : null
   if (!bypassCache && polishCache && cacheKey) {
     const cachedText = getCachedPolish(polishCache, cacheKey)
     if (cachedText !== null) {
-      if (polishModel !== null && !(await isModelListed(llmCtx, polishModel.provider, polishModel.model))) {
+      if (
+        polishModel !== null &&
+        !(await isModelListedCached(llmCtx, polishModel.provider, polishModel.model, listedModelsCache))
+      ) {
         throw modelUnavailableError(polishModel)
       }
       return cachedText
@@ -1283,19 +1471,26 @@ async function polishDraft(
     const pinnedKey = modelCacheKey(polishModel.provider, polishModel.model)
     const cachedPinned = readCachedCapabilities(capabilitiesCache, pinnedKey)
     if (cachedPinned !== null) {
-      if (!(await isModelListed(llmCtx, polishModel.provider, polishModel.model))) {
+      if (!(await isModelListedCached(llmCtx, polishModel.provider, polishModel.model, listedModelsCache))) {
         throw modelUnavailableError(polishModel)
       }
       capabilities = cachedPinned
     } else {
       const [listed, resolved] = await Promise.all([
-        isModelListed(llmCtx, polishModel.provider, polishModel.model),
+        isModelListedCached(llmCtx, polishModel.provider, polishModel.model, listedModelsCache),
         resolveModelCapabilities(llmCtx, polishModel.provider, polishModel.model),
       ])
       if (!listed) throw modelUnavailableError(polishModel)
       if (resolved.ok) writeCachedCapabilities(capabilitiesCache, pinnedKey, resolved)
       capabilities = resolved
     }
+  }
+
+  const { text: masked, blocks } = extractPastedBlocks(text)
+  // Paste-only drafts contain no user prose to polish: return normalized text
+  // immediately without calling the model or evicting real polishCache entries.
+  if (isPasteOnly(masked, blocks)) {
+    return normalizedForCache
   }
 
   // Always turn off thinking (or fall back to minimal/low) when supported,
@@ -1309,7 +1504,6 @@ async function polishDraft(
   const effortBypassed =
     effortKey !== null && emptyEffortRoutes !== null && isEffortBypassed(emptyEffortRoutes, effortKey)
   const effectiveEffort = effortBypassed ? undefined : capabilities.preferredEffort
-  const { text: masked, blocks } = extractFencedBlocks(text)
   const deadline = Date.now() + timeoutMs
   let suggestion
   try {
@@ -1344,13 +1538,16 @@ async function polishDraft(
       effortBypassed,
       effortKey,
       emptyEffortRoutes,
+      dynamicMaxTokens: computeStep2MaxTokens(masked.length, layer, capabilities.maxTokens),
       timeoutMs: remaining,
       system: polishSystemPrompt(attachments === true, layer),
       maxChars: MAX_RESULT_CHARS,
     })
   } catch (error) {
     if ((error?.code === 'unavailable' || error?.code === 'timeout') && !signal?.aborted) {
-      capabilitiesCache?.delete(modelCacheKey(provider, model))
+      const key = modelCacheKey(provider, model)
+      capabilitiesCache?.delete(key)
+      listedModelsCache?.delete(key)
     }
     throw error
   }
@@ -1391,10 +1588,12 @@ export function apply(ctx, config, options = {}) {
   let modelServices = null
   const emptyEffortRoutes = new Map()
   const capabilitiesCache = new Map()
+  const listedModelsCache = new Map()
   const polishCache = new Map()
   const clearCaches = () => {
     emptyEffortRoutes.clear()
     capabilitiesCache.clear()
+    listedModelsCache.clear()
     polishCache.clear()
   }
 
@@ -1465,6 +1664,7 @@ export function apply(ctx, config, options = {}) {
             bypassCache,
             emptyEffortRoutes,
             capabilitiesCache,
+            listedModelsCache,
             polishCache,
             timeoutMs: editTimeoutMs,
           },

@@ -25,7 +25,16 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { apply, Config, fastClassifyDraft, inject, polishBlocks, polishClassifyPrompt } from '../index.js'
+import {
+  apply,
+  computeStep2MaxTokens,
+  Config,
+  extractPastedBlocks,
+  fastClassifyDraft,
+  inject,
+  polishBlocks,
+  polishClassifyPrompt,
+} from '../index.js'
 
 const MAX_CHARS = 8000
 const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
@@ -177,7 +186,7 @@ function fakeModel({
   const calls = []
   const classifyCalls = () => calls.filter((c) => c.system === polishClassifyPrompt())
   const polishCalls = () => calls.filter((c) => c.system !== polishClassifyPrompt())
-  const stats = { resolveInfoCalls: 0 }
+  const stats = { resolveInfoCalls: 0, listModelsCalls: 0 }
   const providers = [
     { id: 'p', name: 'Provider P' },
     { id: 'q', name: 'Provider Q' },
@@ -232,6 +241,7 @@ function fakeModel({
         return providers.map((entry) => ({ ...entry }))
       },
       async listModels(provider) {
+        stats.listModelsCalls += 1
         if (provider === catalogThrowsProvider) throw new Error('the catalog is broken')
         return (models[provider] ?? []).map((entry) => ({ ...entry }))
       },
@@ -1164,6 +1174,135 @@ describe('polish route', () => {
     assert.equal(model.classifyCalls().length, 0, 'fast-path must skip Step 1 LLM call')
     assert.match(model.polishCalls()[0].system, /Layer: CONSERVATIVE/)
     app.teardown()
+  })
+
+  it('masks unfenced stack traces, machine logs, and standalone JSON blocks without swallowing normal prose', () => {
+    const stackDraft =
+      'TypeError: Cannot read properties of undefined\n    at foo (src/foo.js:12:5)\n    at bar (src/bar.js:3:1)\n帮我看看'
+    const pyDraft =
+      '这段报错啥意思？\nTraceback (most recent call last):\n  File "app.py", line 42, in main\n    run()\nValueError: bad'
+    const singleFrameDraft = '帮我修一下这个函数，报错在这：\n    at parse (src/a.ts:8:5)'
+    const logDraft =
+      '日志贴这，帮我找找哪一步卡住了：\n2024-01-01 start\n2024-01-01 step1 ok\n2024-01-01 step2 slow'
+    const jsonDraft = '帮我检查配置：\n{\n  "timeout": 30,\n  "retry": 3\n}'
+    const normalProse = '1. 第一步改配置：把超时改大\n2. 第二步看日志：确认有没有报错'
+    const chineseSchedule = '2026-12-14 回归测试\n2026-12-15 正式上线发布'
+
+    const s = extractPastedBlocks(stackDraft)
+    assert.equal(s.blocks.length, 1)
+    assert.ok(!s.text.includes('src/foo.js:12:5'))
+    assert.ok(s.text.includes('帮我看看'))
+
+    const py = extractPastedBlocks(pyDraft)
+    assert.equal(py.blocks.length, 1)
+    assert.ok(!py.text.includes('app.py'))
+
+    const sf = extractPastedBlocks(singleFrameDraft)
+    assert.equal(sf.blocks.length, 1)
+    assert.ok(!sf.text.includes('src/a.ts:8:5'))
+
+    const l = extractPastedBlocks(logDraft)
+    assert.equal(l.blocks.length, 1)
+    assert.ok(!l.text.includes('step2 slow'))
+
+    const j = extractPastedBlocks(jsonDraft)
+    assert.equal(j.blocks.length, 1)
+    assert.ok(!j.text.includes('"timeout": 30'))
+
+    assert.equal(extractPastedBlocks(normalProse).blocks.length, 0)
+    assert.equal(extractPastedBlocks(chineseSchedule).blocks.length, 0)
+  })
+
+  it('short-circuits paste-only drafts without calling llm, while still failing loudly for unlisted pinned models', async () => {
+    const onlyCode = '```js\nconst a = 1\n```'
+    const model = fakeModel()
+    const app = await boot({ model })
+    const { status, body } = await postPolish(app.polishRoute(), { text: `${onlyCode}\r\n  ` })
+    assert.equal(status, 200)
+    assert.equal(body.text, onlyCode)
+    assert.equal(model.classifyCalls().length, 0)
+    assert.equal(model.polishCalls().length, 0)
+    app.teardown()
+
+    const store = makeEditor()
+    store.ref[VOLATILE_WRITE]({ provider: 'gone', model: 'nope' })
+    const app2 = await boot({ model: fakeModel(), config: store.config })
+    const res2 = await postPolish(app2.polishRoute(), { text: onlyCode })
+    assert.equal(res2.status, 503)
+    assert.equal(res2.body.code, 'model-unavailable')
+    app2.teardown()
+  })
+
+  it('caches pinned model listing across normalized cache hits and invalidates on config save or upstream failure', async () => {
+    let shouldFail = false
+    const model = fakeModel({
+      onPolish() {
+        if (shouldFail) throw new Error('upstream down')
+        return '这个报错是什么意思？'
+      },
+    })
+    const store = makeEditor()
+    store.ref[VOLATILE_WRITE]({ provider: 'p', model: 'm' })
+    const app = await boot({ model, editor: store })
+
+    const r1 = await postPolish(app.polishRoute(), { text: '这个报错是什么意思？' })
+    assert.equal(r1.status, 200)
+    assert.equal(model.stats.listModelsCalls, 1)
+
+    // Trailing whitespace + CRLF hits normalized polishCache and reuses listedModelsCache.
+    const r2 = await postPolish(app.polishRoute(), { text: '这个报错是什么意思？\r\n  ' })
+    assert.equal(r2.status, 200)
+    assert.equal(model.stats.listModelsCalls, 1, 'cached hit must not re-await listModels')
+    assert.equal(model.polishCalls().length, 1)
+
+    // Upstream failure invalidates listedModelsCache so the next call re-checks.
+    shouldFail = true
+    const r3 = await postPolish(app.polishRoute(), { text: '另一个报错是什么意思？' })
+    assert.equal(r3.status, 503)
+    shouldFail = false
+    await postPolish(app.polishRoute(), { text: '另一个报错是什么意思？' })
+    assert.equal(model.stats.listModelsCalls, 2, 'upstream failure must invalidate listedModelsCache')
+
+    // Saving config clears listedModelsCache (the config save itself checks listModels once).
+    const beforeSave = model.stats.listModelsCalls
+    await postRoute(app.route('.config'), '/api/dsh-chat-polish.config', {
+      polishModel: { provider: 'q', model: 'zoom' },
+    })
+    await postPolish(app.polishRoute(), { text: '第三个报错是什么意思？' })
+    assert.equal(model.stats.listModelsCalls, beforeSave + 2)
+    app.teardown()
+  })
+
+  it('caps Step 2 maxTokens dynamically only when thinking is explicitly turned off, never starving reasoning models', async () => {
+    assert.equal(computeStep2MaxTokens(10, 'conservative', 16384), 256)
+    assert.equal(computeStep2MaxTokens(10, 'standard', 16384), 768)
+    assert.equal(computeStep2MaxTokens(500, 'expand', 16384), 2250)
+
+    const offModel = fakeModel({
+      modelInfo: {
+        defaultMaxTokens: 16384,
+        reasoning: { efforts: [{ id: 'off' }, { id: 'high' }], defaultEffort: 'high' },
+      },
+    })
+    const app1 = await boot({ model: offModel })
+    await postPolish(app1.polishRoute(), { text: '这个报错是什么意思？' })
+    const offCall = offModel.polishCalls()[0]
+    assert.equal(offCall.reasoningEffort, 'off')
+    assert.ok(offCall.maxTokens >= 256 && offCall.maxTokens <= 1024, `expected bounded maxTokens, got ${offCall.maxTokens}`)
+    app1.teardown()
+
+    const reasoningModel = fakeModel({
+      modelInfo: {
+        defaultMaxTokens: 16384,
+        reasoning: { efforts: [{ id: 'medium' }, { id: 'high' }], defaultEffort: 'high' },
+      },
+    })
+    const app2 = await boot({ model: reasoningModel })
+    await postPolish(app2.polishRoute(), { text: '这个报错是什么意思？' })
+    const rCall = reasoningModel.polishCalls()[0]
+    assert.equal(rCall.reasoningEffort, undefined)
+    assert.equal(rCall.maxTokens, undefined, 'must not starve reasoning model with tight maxTokens')
+    app2.teardown()
   })
 })
 
