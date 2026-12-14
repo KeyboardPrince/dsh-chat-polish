@@ -1028,6 +1028,54 @@ describe('polish route', () => {
     )
     app.teardown()
   })
+
+  it('caches successful resolveModelInfo lookups across clicks and invalidates on config save or upstream failure', async () => {
+    const model = fakeModel()
+    const app = await boot({ model, editor: makeEditor() })
+    await postPolish(app.polishRoute(), { text: '帮我改第一句' })
+    await postPolish(app.polishRoute(), { text: '帮我改第二句' })
+    assert.equal(model.stats.resolveInfoCalls, 1, 'second polish reuses cached capabilities')
+
+    await postRoute(app.route('.config'), '/api/dsh-chat-polish.config', { polishModel: null })
+    await postPolish(app.polishRoute(), { text: '帮我改第三句' })
+    assert.equal(model.stats.resolveInfoCalls, 2, 'config save invalidates capability cache')
+    app.teardown()
+
+    let shouldThrow = true
+    const flakyModel = fakeModel({
+      onPolish() {
+        if (shouldThrow) throw new Error('upstream reset')
+        return '正常结果'
+      },
+    })
+    const app2 = await boot({ model: flakyModel })
+    const fail = await postPolish(app2.polishRoute(), { text: '帮我改这句' })
+    assert.equal(fail.status, 503)
+    shouldThrow = false
+    const ok = await postPolish(app2.polishRoute(), { text: '帮我改这句' })
+    assert.equal(ok.status, 200)
+    assert.equal(flakyModel.stats.resolveInfoCalls, 2, 'upstream failure invalidates cached capabilities')
+    app2.teardown()
+  })
+
+  it('does not cache failed resolveModelInfo lookups or unlisted pinned models', async () => {
+    const failingInfo = fakeModel({ infoThrows: true })
+    const app1 = await boot({ model: failingInfo })
+    await postPolish(app1.polishRoute(), { text: '帮我改第一句' })
+    await postPolish(app1.polishRoute(), { text: '帮我改第二句' })
+    assert.equal(failingInfo.stats.resolveInfoCalls, 2, 'failed resolveModelInfo must not be cached')
+    app1.teardown()
+
+    const unlisted = fakeModel()
+    const store = makeEditor()
+    store.ref[VOLATILE_WRITE]({ provider: 'q', model: 'gone' })
+    const app2 = await boot({ model: unlisted, config: store.config })
+    const r1 = await postPolish(app2.polishRoute(), { text: '帮我改这句' })
+    assert.equal(r1.status, 503)
+    assert.equal(r1.body.code, 'model-unavailable')
+    assert.equal(unlisted.calls.length, 0)
+    app2.teardown()
+  })
 })
 
 describe('polish model picker', () => {

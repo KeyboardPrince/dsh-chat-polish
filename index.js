@@ -336,6 +336,8 @@ const LOW_THINKING_EFFORTS = ['minimal', 'low']
 const POLISH_MAX_TOKENS_CAP = 32768
 const EMPTY_EFFORT_TTL_MS = 600_000
 const MAX_EMPTY_EFFORT_ENTRIES = 64
+const CAPABILITIES_TTL_MS = 300_000
+const MAX_CAPABILITIES_ENTRIES = 64
 
 function isEffortBypassed(map, key, now = Date.now()) {
   const expiresAt = map.get(key)
@@ -478,6 +480,38 @@ async function resolveModelCapabilities(llmCtx, provider, model) {
       ok: false,
     }
   }
+}
+
+function readCachedCapabilities(cache, key, now = Date.now()) {
+  const entry = cache?.get(key)
+  if (entry === undefined) return null
+  if (now >= entry.expiresAt) {
+    cache.delete(key)
+    return null
+  }
+  return entry.value
+}
+
+function writeCachedCapabilities(cache, key, value, now = Date.now()) {
+  if (!cache || !value?.ok) return
+  for (const [k, entry] of cache) {
+    if (now >= entry.expiresAt) cache.delete(k)
+  }
+  if (cache.has(key)) {
+    cache.delete(key)
+  } else if (cache.size >= MAX_CAPABILITIES_ENTRIES) {
+    cache.delete(cache.keys().next().value)
+  }
+  cache.set(key, { value, expiresAt: now + CAPABILITIES_TTL_MS })
+}
+
+async function getCachedCapabilities(llmCtx, provider, model, cache, now = Date.now()) {
+  const key = `${provider}\0${model}`
+  const cached = readCachedCapabilities(cache, key, now)
+  if (cached !== null) return cached
+  const caps = await resolveModelCapabilities(llmCtx, provider, model)
+  if (caps.ok) writeCachedCapabilities(cache, key, caps, now)
+  return caps
 }
 
 /**
@@ -1121,19 +1155,53 @@ function polishChatWrapper(original, polished) {
  */
 async function polishDraft(
   llmCtx,
-  { text, selection, attachments, polishModel = null, emptyEffortRoutes = null, timeoutMs = EDIT_TIMEOUT_MS },
+  {
+    text,
+    selection,
+    attachments,
+    polishModel = null,
+    emptyEffortRoutes = null,
+    capabilitiesCache = null,
+    timeoutMs = EDIT_TIMEOUT_MS,
+  },
   signal = null,
 ) {
   // A pinned polish model outranks EVERYTHING the request says: the session's
   // model is ignored. A route no longer registered fails loudly — never a
   // silent fallback to some other model.
   let picked = selection ?? llmCtx.agentDefaultModel.currentSelection()
+  let capabilities = null
   if (polishModel !== null) {
-    if (!(await isModelListed(llmCtx, polishModel.provider, polishModel.model))) {
+    const providers = llmCtx.llm.listProviders() ?? []
+    if (!providers.some((entry) => entry?.id === polishModel.provider)) {
       throw failed(
         `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
         'model-unavailable',
       )
+    }
+    const pinnedKey = `${polishModel.provider}\0${polishModel.model}`
+    const cachedPinned = readCachedCapabilities(capabilitiesCache, pinnedKey)
+    if (cachedPinned !== null) {
+      if (!(await isModelListed(llmCtx, polishModel.provider, polishModel.model))) {
+        throw failed(
+          `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
+          'model-unavailable',
+        )
+      }
+      capabilities = cachedPinned
+    } else {
+      const [listed, resolved] = await Promise.all([
+        isModelListed(llmCtx, polishModel.provider, polishModel.model),
+        resolveModelCapabilities(llmCtx, polishModel.provider, polishModel.model),
+      ])
+      if (!listed) {
+        throw failed(
+          `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
+          'model-unavailable',
+        )
+      }
+      if (resolved.ok) writeCachedCapabilities(capabilitiesCache, pinnedKey, resolved)
+      capabilities = resolved
     }
     picked = polishModel
   }
@@ -1145,46 +1213,58 @@ async function polishDraft(
 
   // Always turn off thinking (or fall back to minimal/low) when supported,
   // skipping any effort remembered as returning empty output.
-  const capabilities = await resolveModelCapabilities(llmCtx, provider, model)
+  if (capabilities === null) {
+    capabilities = capabilitiesCache
+      ? await getCachedCapabilities(llmCtx, provider, model, capabilitiesCache)
+      : await resolveModelCapabilities(llmCtx, provider, model)
+  }
   const effortKey = capabilities.preferredEffort ? `${provider}\0${model}\0${capabilities.preferredEffort}` : null
   const effortBypassed =
     effortKey !== null && emptyEffortRoutes !== null && isEffortBypassed(emptyEffortRoutes, effortKey)
   const effectiveEffort = effortBypassed ? undefined : capabilities.preferredEffort
   const { text: masked, blocks } = extractFencedBlocks(text)
   const deadline = Date.now() + timeoutMs
-  const layer = await classifyDraftLayer(llmCtx, {
-    prompt: masked,
-    provider,
-    model,
-    capabilities,
-    effectiveEffort,
-    signal,
-    deadline,
-  })
-  const remaining = deadline - Date.now()
-  if (remaining <= 0) throw failed('the polish timed out', 'timeout')
+  let suggestion
+  try {
+    const layer = await classifyDraftLayer(llmCtx, {
+      prompt: masked,
+      provider,
+      model,
+      capabilities,
+      effectiveEffort,
+      signal,
+      deadline,
+    })
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw failed('the polish timed out', 'timeout')
 
-  const baseInstruction =
-    'Polish this draft inside <draft> so it reads as one clear, complete message; keep my intent and language. Output only the polished text without <draft> tags.'
-  const instruction =
-    blocks.length > 0
-      ? `${baseInstruction} Keep every placeholder like ${blocks[0].token} verbatim and in place; do not alter, remove, or invent placeholders.`
-      : baseInstruction
+    const baseInstruction =
+      'Polish this draft inside <draft> so it reads as one clear, complete message; keep my intent and language. Output only the polished text without <draft> tags.'
+    const instruction =
+      blocks.length > 0
+        ? `${baseInstruction} Keep every placeholder like ${blocks[0].token} verbatim and in place; do not alter, remove, or invent placeholders.`
+        : baseInstruction
 
-  const suggestion = await rewritePrompt(llmCtx, {
-    prompt: masked,
-    instruction,
-    override: { provider, model },
-    signal,
-    capabilities,
-    effectiveEffort,
-    effortBypassed,
-    effortKey,
-    emptyEffortRoutes,
-    timeoutMs: remaining,
-    system: polishSystemPrompt(attachments === true, layer),
-    maxChars: MAX_RESULT_CHARS,
-  })
+    suggestion = await rewritePrompt(llmCtx, {
+      prompt: masked,
+      instruction,
+      override: { provider, model },
+      signal,
+      capabilities,
+      effectiveEffort,
+      effortBypassed,
+      effortKey,
+      emptyEffortRoutes,
+      timeoutMs: remaining,
+      system: polishSystemPrompt(attachments === true, layer),
+      maxChars: MAX_RESULT_CHARS,
+    })
+  } catch (error) {
+    if ((error?.code === 'unavailable' || error?.code === 'timeout') && !signal?.aborted) {
+      capabilitiesCache?.delete(`${provider}\0${model}`)
+    }
+    throw error
+  }
   const restored = restoreFencedBlocks(suggestion, blocks)
   if (exceedsCharLimit(restored, MAX_RESULT_CHARS)) {
     throw failed(`the polished draft exceeds ${MAX_RESULT_CHARS} characters`, 'model-output')
@@ -1220,10 +1300,12 @@ export function apply(ctx, config, options = {}) {
    */
   let modelServices = null
   const emptyEffortRoutes = new Map()
+  const capabilitiesCache = new Map()
 
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
       emptyEffortRoutes.clear()
+      capabilitiesCache.clear()
     }, 'dsh-chat-polish: caches')
   }
 
@@ -1243,6 +1325,7 @@ export function apply(ctx, config, options = {}) {
     ctx.inject(['llm', 'agentDefaultModel'], (llmCtx) => {
       modelServices = llmCtx
       emptyEffortRoutes.clear()
+      capabilitiesCache.clear()
     })
     // The picker page on the plugin's detail sheet is the only editor for
     // `polishModel`; the generated settings form would duplicate it. Tell the
@@ -1288,6 +1371,7 @@ export function apply(ctx, config, options = {}) {
             attachments,
             polishModel: savedPolishModel(),
             emptyEffortRoutes,
+            capabilitiesCache,
             timeoutMs: editTimeoutMs,
           },
           request?.signal ?? null,
@@ -1348,6 +1432,7 @@ export function apply(ctx, config, options = {}) {
         }
         await editor.edit(entry, (current) => ({ ...current, polishModel: next }))
         emptyEffortRoutes.clear()
+        capabilitiesCache.clear()
         return json({ ok: true, saved: savedPolishModel() })
       }),
   })
