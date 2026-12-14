@@ -156,19 +156,31 @@ const EDIT_TIMEOUT_MS = 60000
 const MAX_RESULT_CHARS = MAX_POLISH_CHARS
 
 /**
- * Number of characters a human would count, i.e. Unicode code points.
+ * True when `value` exceeds `max` Unicode code points.
  *
  * Iterating a string yields code points, so a surrogate pair counts once while
  * `String#length` would count it twice. Used for BOTH the cap and the length the
  * client checks, so the two can never disagree.
  *
  * @param {string} value
- * @returns {number}
+ * @param {number} max
+ * @returns {boolean}
  */
-function characterCount(value) {
+function exceedsCharLimit(value, max) {
+  const str = String(value)
+  if (str.length <= max) return false
+  if (str.length > max * 2) return true
   let count = 0
-  for (const _ of value) count += 1
-  return count
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1
+    }
+    count += 1
+    if (count > max) return true
+  }
+  return false
 }
 
 /** JSON response helper. `Response.json` is available on Node 18+. */
@@ -320,7 +332,32 @@ function restoreFencedBlocks(text, blocks) {
  * this set only decides whether asking is possible at all.
  */
 const NO_THINKING_EFFORTS = new Set(['off', 'none', 'disabled'])
+const LOW_THINKING_EFFORTS = ['minimal', 'low']
 const POLISH_MAX_TOKENS_CAP = 32768
+const EMPTY_EFFORT_TTL_MS = 600_000
+const MAX_EMPTY_EFFORT_ENTRIES = 64
+
+function isEffortBypassed(map, key, now = Date.now()) {
+  const expiresAt = map.get(key)
+  if (expiresAt === undefined) return false
+  if (now >= expiresAt) {
+    map.delete(key)
+    return false
+  }
+  return true
+}
+
+function markEffortEmpty(map, key, now = Date.now()) {
+  for (const [k, exp] of map) {
+    if (now >= exp) map.delete(k)
+  }
+  if (map.has(key)) {
+    map.delete(key)
+  } else if (map.size >= MAX_EMPTY_EFFORT_ENTRIES) {
+    map.delete(map.keys().next().value)
+  }
+  map.set(key, now + EMPTY_EFFORT_TTL_MS)
+}
 
 /** Normalize a saved `polishModel` into exactly `null | {provider, model}`. */
 function normalizeSavedModel(value) {
@@ -387,12 +424,32 @@ async function modelCatalog(llmCtx) {
  * @param {{ llm: any }} llmCtx
  * @param {string} provider
  * @param {string} model
- * @returns {Promise<{ efforts: string[], defaultEffort: string | null, offEffort: string | undefined, maxTokens: number | undefined }>}
+ * @returns {Promise<{ efforts: string[], defaultEffort: string | null, offEffort: string | undefined, preferredEffort: string | undefined, maxTokens: number | undefined, ok: boolean }>}
  */
 async function resolveModelCapabilities(llmCtx, provider, model) {
   try {
-    const info = await llmCtx.llm.resolveModelInfo?.(provider, model)
-    const reasoning = info?.reasoning
+    if (typeof llmCtx.llm.resolveModelInfo !== 'function') {
+      return {
+        efforts: [],
+        defaultEffort: null,
+        offEffort: undefined,
+        preferredEffort: undefined,
+        maxTokens: undefined,
+        ok: false,
+      }
+    }
+    const info = await llmCtx.llm.resolveModelInfo(provider, model)
+    if (info === null || typeof info !== 'object') {
+      return {
+        efforts: [],
+        defaultEffort: null,
+        offEffort: undefined,
+        preferredEffort: undefined,
+        maxTokens: undefined,
+        ok: false,
+      }
+    }
+    const reasoning = info.reasoning
     const efforts = Array.isArray(reasoning?.efforts)
       ? reasoning.efforts
           .map((entry) => (typeof entry?.id === 'string' ? entry.id : null))
@@ -404,14 +461,22 @@ async function resolveModelCapabilities(llmCtx, provider, model) {
     // so answering `off` to a model that calls the switch `disabled` asks for a
     // level it never offered — and the call comes back with no text.
     const offEffort = efforts.find((id) => NO_THINKING_EFFORTS.has(id))
-    const declaredMaxTokens = info?.defaultMaxTokens
+    const preferredEffort = offEffort ?? LOW_THINKING_EFFORTS.find((id) => efforts.includes(id))
+    const declaredMaxTokens = info.defaultMaxTokens
     const maxTokens =
       typeof declaredMaxTokens === 'number' && Number.isSafeInteger(declaredMaxTokens) && declaredMaxTokens > 0
         ? Math.min(declaredMaxTokens, POLISH_MAX_TOKENS_CAP)
         : undefined
-    return { efforts, defaultEffort, offEffort, maxTokens }
+    return { efforts, defaultEffort, offEffort, preferredEffort, maxTokens, ok: true }
   } catch {
-    return { efforts: [], defaultEffort: null, offEffort: undefined, maxTokens: undefined }
+    return {
+      efforts: [],
+      defaultEffort: null,
+      offEffort: undefined,
+      preferredEffort: undefined,
+      maxTokens: undefined,
+      ok: false,
+    }
   }
 }
 
@@ -473,6 +538,10 @@ async function rewritePrompt(
     override = null,
     signal = null,
     capabilities = null,
+    effectiveEffort: passedEffectiveEffort,
+    effortBypassed = false,
+    effortKey = null,
+    emptyEffortRoutes = null,
     timeoutMs = EDIT_TIMEOUT_MS,
   },
 ) {
@@ -483,10 +552,11 @@ async function rewritePrompt(
     throw failed('no model is selected in this profile', 'unavailable')
   }
 
-  // Always ask for "off" when the model offers a no-thinking switch, and
+  // Always ask for "off" (or minimal/low) when the model offers it, and
   // otherwise let the channel use its own default.
   const caps = capabilities ?? (await resolveModelCapabilities(llmCtx, provider, model))
-  const effectiveEffort = caps.offEffort
+  const effectiveEffort =
+    passedEffectiveEffort !== undefined || effortBypassed ? passedEffectiveEffort : caps.preferredEffort
   const { maxTokens } = caps
   const base = {
     provider,
@@ -527,25 +597,39 @@ async function rewritePrompt(
     llmCtx,
     {
       ...base,
-      ...effectiveEffort !== undefined ? { reasoningEffort: effectiveEffort } : {},
+      ...(effectiveEffort !== undefined ? { reasoningEffort: effectiveEffort } : {}),
+      ...(effortBypassed && maxTokens !== undefined ? { maxTokens } : {}),
     },
     signal,
     Math.max(1, deadline - Date.now()),
   )
-  record(`effort=${effectiveEffort ?? 'channel-default'} maxTokens=none`, result)
-  if (sanitizeSuggestion(result.text, prompt) === '' && (effectiveEffort !== undefined || maxTokens !== undefined)) {
+  record(
+    `effort=${effectiveEffort ?? 'channel-default'} maxTokens=${effortBypassed && maxTokens !== undefined ? maxTokens : 'none'}`,
+    result,
+  )
+  const firstSanitized = sanitizeSuggestion(result.text, prompt)
+  const shouldRetry = effectiveEffort !== undefined || (!effortBypassed && maxTokens !== undefined)
+  if (firstSanitized === '' && shouldRetry) {
     const remaining = deadline - Date.now()
     if (remaining <= 0) throw failed('the polish timed out', 'timeout')
     result = await runCall(
       llmCtx,
       {
         ...base,
-        ...maxTokens !== undefined ? { maxTokens } : {},
+        ...(maxTokens !== undefined ? { maxTokens } : {}),
       },
       signal,
       remaining,
     )
     record(`effort=channel-default maxTokens=${maxTokens ?? 'none'}`, result)
+    if (
+      effectiveEffort !== undefined &&
+      effortKey &&
+      emptyEffortRoutes &&
+      sanitizeSuggestion(result.text, prompt) !== ''
+    ) {
+      markEffortEmpty(emptyEffortRoutes, effortKey)
+    }
   }
 
   const suggestion = sanitizeSuggestion(result.text, prompt)
@@ -556,7 +640,7 @@ async function rewritePrompt(
       : 'the model returned no text'
     throw failed(`${headline} (${diag})`, 'model-output')
   }
-  if (characterCount(suggestion) > maxChars) {
+  if (exceedsCharLimit(suggestion, maxChars)) {
     throw failed(`the polished draft exceeds ${maxChars} characters`, 'model-output')
   }
   return suggestion
@@ -643,7 +727,10 @@ function parseLayer(text) {
  * failures propagate; an unparseable or empty reply falls back safely to
  * `'conservative'`.
  */
-async function classifyDraftLayer(llmCtx, { prompt, provider, model, capabilities, signal, deadline }) {
+async function classifyDraftLayer(
+  llmCtx,
+  { prompt, provider, model, capabilities, effectiveEffort, signal, deadline },
+) {
   const remaining = deadline - Date.now()
   if (remaining <= 0) throw failed('the polish timed out', 'timeout')
   const classifyMaxTokens = capabilities.maxTokens !== undefined ? Math.min(32, capabilities.maxTokens) : 32
@@ -655,7 +742,7 @@ async function classifyDraftLayer(llmCtx, { prompt, provider, model, capabilitie
       system: POLISH_CLASSIFY_SYSTEM,
       temperature: 0,
       maxTokens: classifyMaxTokens,
-      ...(capabilities.offEffort !== undefined ? { reasoningEffort: capabilities.offEffort } : {}),
+      ...(effectiveEffort !== undefined ? { reasoningEffort: effectiveEffort } : {}),
       messages: [
         {
           role: 'user',
@@ -832,7 +919,7 @@ function readPolishRequest(request) {
       if (typeof body.text !== 'string' || body.text.trim() === '') {
         throw badRequest('"text" must be a non-empty string')
       }
-      if (characterCount(body.text) > MAX_POLISH_CHARS) {
+      if (exceedsCharLimit(body.text, MAX_POLISH_CHARS)) {
         throw badRequest(`"text" exceeds ${MAX_POLISH_CHARS} characters`)
       }
       let selection = null
@@ -996,7 +1083,7 @@ function polishChatWrapper(original, polished) {
  */
 async function polishDraft(
   llmCtx,
-  { text, selection, attachments, polishModel = null, timeoutMs = EDIT_TIMEOUT_MS },
+  { text, selection, attachments, polishModel = null, emptyEffortRoutes = null, timeoutMs = EDIT_TIMEOUT_MS },
   signal = null,
 ) {
   // A pinned polish model outranks EVERYTHING the request says: the session's
@@ -1018,8 +1105,13 @@ async function polishDraft(
     throw failed('no model is selected in this profile', 'unavailable')
   }
 
-  // Always turn off thinking when the model offers a no-thinking switch.
+  // Always turn off thinking (or fall back to minimal/low) when supported,
+  // skipping any effort remembered as returning empty output.
   const capabilities = await resolveModelCapabilities(llmCtx, provider, model)
+  const effortKey = capabilities.preferredEffort ? `${provider}\0${model}\0${capabilities.preferredEffort}` : null
+  const effortBypassed =
+    effortKey !== null && emptyEffortRoutes !== null && isEffortBypassed(emptyEffortRoutes, effortKey)
+  const effectiveEffort = effortBypassed ? undefined : capabilities.preferredEffort
   const { text: masked, blocks } = extractFencedBlocks(text)
   const deadline = Date.now() + timeoutMs
   const layer = await classifyDraftLayer(llmCtx, {
@@ -1027,6 +1119,7 @@ async function polishDraft(
     provider,
     model,
     capabilities,
+    effectiveEffort,
     signal,
     deadline,
   })
@@ -1046,12 +1139,16 @@ async function polishDraft(
     override: { provider, model },
     signal,
     capabilities,
+    effectiveEffort,
+    effortBypassed,
+    effortKey,
+    emptyEffortRoutes,
     timeoutMs: remaining,
     system: polishSystemPrompt(attachments === true, layer),
     maxChars: MAX_RESULT_CHARS,
   })
   const restored = restoreFencedBlocks(suggestion, blocks)
-  if (characterCount(restored) > MAX_RESULT_CHARS) {
+  if (exceedsCharLimit(restored, MAX_RESULT_CHARS)) {
     throw failed(`the polished draft exceeds ${MAX_RESULT_CHARS} characters`, 'model-output')
   }
   const cleaned = stripChatWrapper(text, restored)
@@ -1084,6 +1181,13 @@ export function apply(ctx, config, options = {}) {
    * being added to the hard `inject` list.
    */
   let modelServices = null
+  const emptyEffortRoutes = new Map()
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      emptyEffortRoutes.clear()
+    }, 'dsh-chat-polish: caches')
+  }
 
   /**
    * The Config values this activation received. `polishModel` is volatile, so
@@ -1100,6 +1204,7 @@ export function apply(ctx, config, options = {}) {
   if (typeof ctx.inject === 'function') {
     ctx.inject(['llm', 'agentDefaultModel'], (llmCtx) => {
       modelServices = llmCtx
+      emptyEffortRoutes.clear()
     })
     // The picker page on the plugin's detail sheet is the only editor for
     // `polishModel`; the generated settings form would duplicate it. Tell the
@@ -1144,6 +1249,7 @@ export function apply(ctx, config, options = {}) {
             selection,
             attachments,
             polishModel: savedPolishModel(),
+            emptyEffortRoutes,
             timeoutMs: editTimeoutMs,
           },
           request?.signal ?? null,
@@ -1203,6 +1309,7 @@ export function apply(ctx, config, options = {}) {
           throw failed('configuration cannot be saved in this profile', 'unavailable')
         }
         await editor.edit(entry, (current) => ({ ...current, polishModel: next }))
+        emptyEffortRoutes.clear()
         return json({ ok: true, saved: savedPolishModel() })
       }),
   })

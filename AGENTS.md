@@ -50,9 +50,10 @@ before "fixing" any of them:
   that legitimately expanded is not rejected by a smaller limit hiding behind it.
 - **思考档位 ids belong to the model, never to a list here.** Polish always
   requests the model's own no-thinking switch (`off` / `none` / `disabled`, as
-  declared by `resolveModelInfo`) when available and falls back to the model's
-  default otherwise; it never forwards the session's thinking effort, so polish
-  stays fast and cannot carry a stale or unsupported effort id into the call.
+  declared by `resolveModelInfo`) when available, otherwise falls back to
+  `minimal` / `low` if advertised, and leaves the field unset (model default)
+  otherwise; it never forwards the session's thinking effort, so polish stays
+  fast and cannot carry a stale or unsupported effort id into the call.
 - **The polish system prompt is the contract.** Every rule the result must obey
   lives in the stacked blocks, and `polishChatWrapper` is the code-level net
   under them for the chat-reply failure mode. Adding a rule means adding it to a

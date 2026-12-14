@@ -160,6 +160,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 function fakeModel({
   chunks = [{ type: 'text-delta', index: 0, text: '帮我看看这个报错' }],
   chunksQueue = null,
+  onPolish = null,
   classifyText = 'STANDARD',
   classifyChunks = null,
   throws = null,
@@ -199,9 +200,11 @@ function fakeModel({
         const polishIndex = polishCalls().length - 1
         const set = isClassify
           ? (classifyChunks ?? [{ type: 'text-delta', index: 0, text: classifyText }])
-          : chunksQueue === null
-            ? chunks
-            : chunksQueue[Math.min(polishIndex, chunksQueue.length - 1)]
+          : onPolish
+            ? [{ type: 'text-delta', index: 0, text: onPolish(options, polishIndex) }]
+            : chunksQueue === null
+              ? chunks
+              : chunksQueue[Math.min(polishIndex, chunksQueue.length - 1)]
         return (async function* () {
           if (throws) throw throws
           let index = 0
@@ -875,6 +878,71 @@ describe('polish route', () => {
     })
     assert.equal(status, 200)
     assert.equal(body.ok, true)
+    app.teardown()
+  })
+
+  it('accepts 8000 emoji code points and rejects 8001 without calling llm', async () => {
+    const model = fakeModel({ chunks: [{ type: 'text-delta', index: 0, text: 'ok' }] })
+    const app = await boot({ model })
+    const ok = await postPolish(app.polishRoute(), { text: '😀'.repeat(8000) })
+    assert.equal(ok.status, 200)
+    const callsBefore = model.calls.length
+    const tooLong = await postPolish(app.polishRoute(), { text: '😀'.repeat(8001) })
+    assert.equal(tooLong.status, 400)
+    assert.equal(model.calls.length, callsBefore)
+    app.teardown()
+  })
+
+  it('falls back to minimal or low reasoning effort when no off switch is advertised, and leaves undefined when only medium/high exist', async () => {
+    const lowModel = fakeModel({
+      modelInfo: { reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }], defaultEffort: 'high' } },
+    })
+    const app1 = await boot({ model: lowModel })
+    await postPolish(app1.polishRoute(), { text: '帮我改一下这句话' })
+    assert.equal(lowModel.classifyCalls()[0].reasoningEffort, 'low')
+    assert.equal(lowModel.polishCalls()[0].reasoningEffort, 'low')
+    app1.teardown()
+
+    const minimalModel = fakeModel({
+      modelInfo: { reasoning: { efforts: [{ id: 'low' }, { id: 'minimal' }], defaultEffort: 'low' } },
+    })
+    const app2 = await boot({ model: minimalModel })
+    await postPolish(app2.polishRoute(), { text: '帮我改一下这句话' })
+    assert.equal(minimalModel.polishCalls()[0].reasoningEffort, 'minimal')
+    app2.teardown()
+
+    const highOnlyModel = fakeModel({
+      modelInfo: { reasoning: { efforts: [{ id: 'medium' }, { id: 'high' }], defaultEffort: 'high' } },
+    })
+    const app3 = await boot({ model: highOnlyModel })
+    await postPolish(app3.polishRoute(), { text: '帮我改一下这句话' })
+    assert.equal(highOnlyModel.polishCalls()[0].reasoningEffort, undefined)
+    app3.teardown()
+  })
+
+  it('remembers when preferredEffort returns empty text and skips it in both Step 1 and Step 2 until config save', async () => {
+    let polishAttempts = 0
+    const model = fakeModel({
+      onPolish(options) {
+        polishAttempts += 1
+        return options.reasoningEffort === 'off' ? '' : '润色结果'
+      },
+    })
+    const app = await boot({ model, editor: makeEditor() })
+    const r1 = await postPolish(app.polishRoute(), { text: '帮我改一下第一句' })
+    assert.equal(r1.status, 200)
+    assert.equal(polishAttempts, 2)
+
+    const r2 = await postPolish(app.polishRoute(), { text: '帮我改一下第二句' })
+    assert.equal(r2.status, 200)
+    assert.equal(polishAttempts, 3, 'second polish skips the remembered failing effort')
+    assert.equal(model.classifyCalls()[1].reasoningEffort, undefined, 'Step 1 also skips remembered failing effort')
+    assert.equal(model.polishCalls()[2].reasoningEffort, undefined)
+    assert.equal(model.polishCalls()[2].maxTokens, 32768, 'skips straight to the winning retry shape')
+
+    await postRoute(app.route('.config'), '/api/dsh-chat-polish.config', { polishModel: null })
+    await postPolish(app.polishRoute(), { text: '帮我改一下第三句' })
+    assert.equal(model.polishCalls()[3].reasoningEffort, 'off', 'config save clears empty-effort memory')
     app.teardown()
   })
 })
