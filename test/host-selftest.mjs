@@ -280,7 +280,7 @@ describe('polish route', () => {
     assert.equal(model.polishCalls()[0].reasoningEffort, 'off')
     // The polish instruction rides the user message; the system prompt is the
     // polish rule set, not some other task's.
-    assert.match(model.polishCalls()[0].system, /polish and expand/i)
+    assert.match(model.polishCalls()[0].system, /polish a user's chat draft/i)
     const user = model.polishCalls()[0].messages[0].content.map((block) => block.text).join('')
     assert.match(user, /<draft>\n这个报错啥意思\n<\/draft>/)
     // The draft is the first thing the model reads and the output directive is
@@ -353,7 +353,8 @@ describe('polish route', () => {
     )
     assert.deepEqual(
       polishBlocks(false, 'standard').map((block) => block.id),
-      ['core', 'paste', 'layer', 'missing', 'no-actions', 'deai', 'self-check', 'contract'],
+      ['core', 'paste', 'layer', 'missing', 'deai', 'self-check', 'contract'],
+      'standard forbids adding robustness requirements, so no-actions stays on expand only',
     )
     assert.deepEqual(
       polishBlocks(false, 'expand').map((block) => block.id),
@@ -361,8 +362,13 @@ describe('polish route', () => {
     )
     assert.deepEqual(
       polishBlocks(true, 'standard').map((block) => block.id),
-      ['core', 'paste', 'layer', 'no-actions', 'deai', 'self-check', 'contract'],
+      ['core', 'paste', 'layer', 'deai', 'self-check', 'contract'],
       'an attachment may already answer the clarifying line, so that block is dropped',
+    )
+    assert.deepEqual(
+      polishBlocks(true, 'expand').map((block) => block.id),
+      ['core', 'paste', 'layer', 'no-actions', 'deai', 'self-check', 'contract'],
+      'expand with attachments drops missing-info while keeping no-actions',
     )
   })
 
@@ -385,21 +391,26 @@ describe('polish route', () => {
     assert.match(classify, /sequential decision tree/)
     assert.match(classify, /Polite work requests with a question mark/)
     assert.match(classify, /-> EXPAND/)
+    assert.match(classify, /重构这个函数：拆成两个、补上类型，行为不变" -> EXPAND/)
+    assert.doesNotMatch(classify, /登录接口报 500 了帮我修一下/)
     assert.match(classify, /If still unsure, choose CONSERVATIVE/)
 
     const conservative = Object.fromEntries(polishBlocks(false, 'conservative').map((b) => [b.id, b.text]))
+    assert.doesNotMatch(conservative.core, /polish and expand/i)
     assert.match(conservative.layer, /Layer: CONSERVATIVE/)
     assert.match(conservative.layer, /original audience, person, and tone/)
+    assert.match(conservative.layer, /这个报错啥意思？/)
     assert.equal(conservative.missing, undefined)
     assert.equal(conservative['no-actions'], undefined)
 
     const standard = Object.fromEntries(polishBlocks(false, 'standard').map((b) => [b.id, b.text]))
     assert.match(standard.layer, /Layer: STANDARD/)
     assert.match(standard.layer, /without inventing file paths or locations/)
-    assert.match(standard['no-actions'], /Adding a REQUIREMENT is your job; adding an ACTION is not/)
-    assert.match(standard['no-actions'], /deleting or expiring logs/)
+    assert.match(standard.layer, /tentative or exploratory phrasing/)
+    assert.equal(standard['no-actions'], undefined)
     assert.match(standard.missing, /confirm whatever is unclear/)
-    assert.match(standard.missing, /earlier conversation context/)
+    assert.match(standard.missing, /current workspace or earlier conversation context/)
+    assert.match(standard.missing, /这个 README/)
     assert.match(standard.deai, /delve, seamlessly, leverage/)
     assert.match(standard['self-check'], /strictly enforce all three invariants/)
     assert.match(standard['self-check'], /Every pasted block and placeholder stays identical/)
@@ -407,7 +418,10 @@ describe('polish route', () => {
 
     const expand = Object.fromEntries(polishBlocks(false, 'expand').map((b) => [b.id, b.text]))
     assert.match(expand.layer, /Layer: EXPAND/)
-    assert.match(expand.layer, /2 to 3 concise, task-specific/)
+    assert.match(expand.layer, /up to 2 concise, task-specific/)
+    assert.match(expand.layer, /never pad with generic boilerplate/)
+    assert.match(expand['no-actions'], /Adding a REQUIREMENT is your job; adding an ACTION is not/)
+    assert.match(expand['no-actions'], /deleting or expiring logs/)
   })
 
   it('leaves the clarifying block out when the draft carries attachments', async () => {

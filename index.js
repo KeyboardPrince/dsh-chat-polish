@@ -706,7 +706,7 @@ async function rewritePrompt(
  * next message.
  */
 const POLISH_CORE_RULES = [
-  'You polish and expand a user\'s chat draft so it becomes a clear, complete message — whether addressed to a coding assistant or written for a human.',
+  'You polish a user\'s chat draft so it becomes a clear, complete message — whether addressed to a coding assistant or written for a human.',
   'Fix typos and grammar, complete vague or abbreviated wording, and reorganize sentences that are hard to follow.',
   'Preserve the user\'s intent, facts, and the language the draft is written in; never answer the draft, and never add a fact the draft does not contain. What MAY be added is decided by the layer that follows.',
   'Output the COMPLETE polished text — every sentence of the draft, rewritten or not; never abbreviate, summarize, or use ellipses ("…", "...") as placeholders.',
@@ -741,7 +741,7 @@ const POLISH_CLASSIFY_SYSTEM = [
   '- "帮我写个周报，包含本周进度和下周计划" -> STANDARD',
   '- "把这个按钮改小一点，颜色换成蓝色" -> STANDARD',
   '- "写个脚本解析 CSV，改完跑下测试" -> EXPAND',
-  '- "登录接口报 500 了帮我修一下" -> EXPAND',
+  '- "重构这个函数：拆成两个、补上类型，行为不变" -> EXPAND',
   'Reply with EXACTLY ONE word: CONSERVATIVE, STANDARD, or EXPAND. Nothing else.',
 ].join('\n')
 
@@ -754,6 +754,8 @@ export function polishClassifyPrompt() {
   return POLISH_CLASSIFY_SYSTEM
 }
 
+const LAYER_RE = /\b(CONSERVATIVE|STANDARD|EXPAND)\b/i
+
 /**
  * Parse a classifier response into one of the three layers, or `null` when
  * the output is empty or unparseable.
@@ -761,8 +763,6 @@ export function polishClassifyPrompt() {
  * @param {string} text
  * @returns {'conservative' | 'standard' | 'expand' | null}
  */
-const LAYER_RE = /\b(CONSERVATIVE|STANDARD|EXPAND)\b/i
-
 function parseLayer(text) {
   const match = String(text).match(LAYER_RE)
   return match ? match[1].toLowerCase() : null
@@ -900,16 +900,19 @@ const POLISH_LAYER_RULES = {
     'Layer: CONSERVATIVE. Restructure and clarify only — add nothing.',
     'Keep the draft\'s original audience, person, and tone (never turn human-facing prose into an assistant command).',
     'Never answer a question, never add requirements or acceptance criteria, and never invent a fact the draft is missing.',
-    'Example (calibration only): "今天上线延后了，接口还有点问题，明天再发" -> "今天的上线暂时延后，接口还有问题需要处理，改为明天发布。"',
+    'Examples (calibration only):',
+    '- "今天上线延后了，接口还有点问题，明天再发" -> "今天的上线暂时延后，接口还有问题需要处理，改为明天发布。"',
+    '- "这个报错啥意思？" -> "这个报错是什么意思？"',
   ].join('\n'),
   standard: [
     'Layer: STANDARD. Restructure the task clearly; where it helps, state the expected output form (e.g. code, diff, list) without inventing file paths or locations.',
-    'Do NOT add robustness requirements (no edge cases, error handling, or tests).',
+    'Preserve tentative or exploratory phrasing ("能不能", "是否可以", "can we") instead of turning a check into a direct command to implement.',
+    'Do NOT add robustness requirements (no edge cases, error handling, troubleshooting steps, or tests).',
     'Example (calibration only): "把这个按钮改小一点，颜色换成蓝色" -> "请将这个按钮的尺寸调小，并将颜色改为蓝色。"',
   ].join('\n'),
   expand: [
     'Layer: EXPAND. Restructure the task clearly; where it helps, state the expected output form without inventing file paths or locations.',
-    'Add 2 to 3 concise, task-specific quality or acceptance criteria that a competent engineer would ask for — stay brief and never pad into a generic checklist.',
+    'Add up to 2 concise, task-specific quality or acceptance criteria only where the draft leaves real engineering gaps — never pad with generic boilerplate (e.g. "结构清晰", "易于维护", "clean/maintainable code"), and add none if the draft is already specific enough.',
     'Example (calibration only): "写个脚本解析 CSV，改完跑下测试" -> "请编写一个解析 CSV 的脚本，处理好空行与字段转义，并运行测试验证解析结果正确。"',
   ].join('\n'),
 }
@@ -918,11 +921,13 @@ const POLISH_LAYER_RULES = {
  * The missing-information line, stacked only for `standard` and `expand`
  * layers (physically omitted for `conservative`).
  */
-const POLISH_MISSING_INFO =
-  'If the draft is a standalone task that lacks something it cannot run without ("this error" with no error, no system, no file, no version): do not guess and do not invent it. End the draft with ONE short line addressed to the assistant, in the draft\'s language, asking it to confirm whatever is unclear before starting. No heading, no question to the user. If the draft clearly refers to earlier conversation context ("刚才那个", "上面的文件", "that function", "here"), keep that reference as-is and do NOT add a confirmation line.'
+const POLISH_MISSING_INFO = [
+  'If the draft is a standalone task missing core intent, scope, or rules that cannot be inferred even by reading the workspace (e.g. "优化一下性能" with no target, or "批量重命名图片" with no naming rule): do not guess and do not invent them. End the draft with ONE short line addressed to the assistant, in the draft\'s language, asking it to confirm whatever is unclear before starting. No heading, no question to the user.',
+  'Do NOT add a confirmation line when the draft points to the current workspace or earlier conversation context ("这个 README", "这个函数", "这段 SQL", "这个 CLI", "刚才那个", "上面的文件", "this file", "that function", "here") — keep those references as-is.',
+].join('\n')
 
 /**
- * The floor under the layers that may add requirements.
+ * The floor under the expand layer, which may add requirements.
  *
  * Stating a requirement and performing an action are different things, and a
  * test round against the real model made the difference visible: given "日志留
@@ -931,12 +936,12 @@ const POLISH_MISSING_INFO =
  * draft and does not come back once it has run.
  *
  * The permission itself stays: adding requirements and acceptance criteria is
- * what this plugin is for. Only steps that act on data or a running system are
+ * what `expand` is for. Only steps that act on data or a running system are
  * out, and only when the draft never asked for them.
  *
- * Stacked on every request: the router picks the layer during the same call, so
- * the conservative case cannot be told apart in advance, and the rule is inert
- * when the draft lands there.
+ * Stacked only for `expand`: `standard` explicitly forbids adding robustness
+ * requirements, so carrying "Adding a REQUIREMENT is your job" on `standard`
+ * would contradict its own layer rule.
  */
 const POLISH_NO_ACTIONS = [
   'Adding a REQUIREMENT is your job; adding an ACTION is not. Never add a step the draft never asked for that acts on data or a running system: deleting or expiring logs, clearing or rewriting rows, overwriting files, changing live settings, deploying or restarting anything.',
@@ -988,18 +993,17 @@ const POLISH_OUTPUT_CONTRACT = [
 ].join('\n')
 
 /**
- * The prompt blocks for one request, in the order they are stacked.
+ * The prompt blocks for one Step 2 rewrite request, in the order they are
+ * stacked for the classified layer.
  *
- * Every request carries the router, because the layer is decided inside this
- * same call: there is no second request that could carry a chosen one.
- *
- * Returned as \`{ id, text }\` pairs and exported, so the tests can pin WHICH
+ * Returned as `{ id, text }` pairs and exported, so the tests can pin WHICH
  * blocks are stacked and in WHAT ORDER without pinning the wording of any one of
  * them. The tests this replaced compared the positions of two phrases in the
  * joined string: every rewording broke them, and one passed vacuously when its
- * phrase was gone, because \`indexOf\` answers -1 rather than failing.
+ * phrase was gone, because `indexOf` answers -1 rather than failing.
  *
  * @param {boolean} [attachments] - whether the draft carries attachments.
+ * @param {'conservative' | 'standard' | 'expand'} [layer] - the classified polish layer.
  * @returns {{ id: string, text: string }[]} the blocks, in order.
  */
 export function polishBlocks(attachments = false, layer = 'standard') {
@@ -1009,8 +1013,10 @@ export function polishBlocks(attachments = false, layer = 'standard') {
     { id: 'paste', text: POLISH_PASTE_RULE },
     { id: 'layer', text: POLISH_LAYER_RULES[resolvedLayer] },
   ]
-  if (resolvedLayer !== 'conservative') {
-    if (attachments !== true) blocks.push({ id: 'missing', text: POLISH_MISSING_INFO })
+  if (resolvedLayer !== 'conservative' && attachments !== true) {
+    blocks.push({ id: 'missing', text: POLISH_MISSING_INFO })
+  }
+  if (resolvedLayer === 'expand') {
     blocks.push({ id: 'no-actions', text: POLISH_NO_ACTIONS })
   }
   blocks.push({ id: 'deai', text: POLISH_DEAI })
@@ -1210,6 +1216,13 @@ function polishChatWrapper(original, polished) {
   return null
 }
 
+function modelUnavailableError(polishModel) {
+  return failed(
+    `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
+    'model-unavailable',
+  )
+}
+
 /**
  * One polish call: the draft in, the polished draft out. Reuses the rewrite
  * call shape (hints, effort semantics, empty-output fallback) with the polish
@@ -1219,13 +1232,6 @@ function polishChatWrapper(original, polished) {
  * @param {{ text: string, selection: { provider: string, model: string, effort: string | null } | null, attachments: boolean, polishModel: { provider: string, model: string } | null }} input
  * @returns {Promise<string>} the polished draft
  */
-function modelUnavailableError(polishModel) {
-  return failed(
-    `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
-    'model-unavailable',
-  )
-}
-
 async function polishDraft(
   llmCtx,
   {
