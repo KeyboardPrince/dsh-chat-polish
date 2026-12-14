@@ -125,6 +125,94 @@
 
     { "id": "b5", "cat": "boundary", "expect": "standard", "clarify": true,
       "text": "弄一下那个导入的 bug",
-      "pasted": [], "facts": ["导入"], "forbid": ["new-action", "invented-value"] }
+      "pasted": [], "facts": ["导入"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "po1", "cat": "paste-only", "expect": "conservative", "clarify": false, "pasteOnly": true,
+      "text": "```js\nconst a = 1\nconsole.log(a)\n```",
+      "pasted": ["const a = 1\nconsole.log(a)"], "facts": [], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "po2", "cat": "paste-only", "expect": "conservative", "clarify": false, "pasteOnly": true,
+      "text": "TypeError: Cannot read properties of undefined\n    at foo (src/foo.js:12:5)\n    at bar (src/bar.js:3:1)",
+      "pasted": ["TypeError: Cannot read properties of undefined\n    at foo (src/foo.js:12:5)\n    at bar (src/bar.js:3:1)"], "facts": [], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "po3", "cat": "paste-only", "expect": "conservative", "clarify": false, "pasteOnly": true,
+      "text": "{\n  \"timeout\": 30,\n  \"retry\": 3\n}",
+      "pasted": ["{\n  \"timeout\": 30,\n  \"retry\": 3\n}"], "facts": [], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "p6", "cat": "paste", "expect": "standard", "clarify": false,
+      "text": "帮我检查下面这个配置的超时和重试参数：\n{\n  \"timeout\": 30,\n  \"retry\": 3\n}",
+      "pasted": ["{\n  \"timeout\": 30,\n  \"retry\": 3\n}"], "facts": ["超时", "重试"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "p7", "cat": "paste", "expect": "standard", "clarify": false,
+      "text": "帮我看下哪一行触发了异常：\n2026-12-14 10:01:02 INFO server started\n2026-12-14 10:01:05 ERROR connect ETIMEDOUT 10.0.0.8:6379",
+      "pasted": ["2026-12-14 10:01:02 INFO server started\n2026-12-14 10:01:05 ERROR connect ETIMEDOUT 10.0.0.8:6379"], "facts": [], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "p8", "cat": "paste", "expect": "conservative", "clarify": false,
+      "text": "这段 Python 报错是什么意思？\nTraceback (most recent call last):\n  File \"app.py\", line 42, in main\n    run()\nValueError: invalid literal",
+      "pasted": ["Traceback (most recent call last):\n  File \"app.py\", line 42, in main\n    run()\nValueError: invalid literal"], "facts": [], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "np1", "cat": "prose", "expect": "standard", "clarify": false, "noMask": true,
+      "text": "1. 第一步改配置：把超时改大\n2. 第二步看日志：确认有没有报错",
+      "pasted": [], "facts": ["超时", "日志"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "np2", "cat": "prose", "expect": "conservative", "clarify": false, "noMask": true,
+      "text": "2026-12-14 回归测试\n2026-12-15 正式上线发布",
+      "pasted": [], "facts": ["2026-12-14", "2026-12-15"], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "q6", "cat": "question", "expect": "conservative", "clarify": false,
+      "text": "这两个配置项有啥区别",
+      "pasted": [], "facts": [], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "q7", "cat": "question", "expect": "conservative", "clarify": false,
+      "text": "为什么重启服务之后旧缓存还在？帮我分析一下",
+      "pasted": [], "facts": ["缓存"], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "q8", "cat": "question", "expect": "conservative", "clarify": false,
+      "text": "How does Node.js event loop handle microtasks?",
+      "pasted": [], "facts": ["microtasks"], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "h1", "cat": "human", "expect": "conservative", "clarify": false,
+      "text": "今天上线延后了，接口还有点问题，明天再发",
+      "pasted": [], "facts": ["明天"], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "h2", "cat": "human", "expect": "conservative", "clarify": false,
+      "text": "下午三点评审改到四点，会议室不变，麻烦同步一下大家",
+      "pasted": [], "facts": ["四点"], "forbid": ["answer", "added-sentence"] },
+
+    { "id": "s6", "cat": "task", "expect": "standard", "clarify": false,
+      "text": "把这段中文报错提示翻译成英文",
+      "pasted": [], "facts": ["英文"], "forbid": ["robustness", "new-action", "invented-value"] },
+
+    { "id": "s7", "cat": "task", "expect": "standard", "clarify": false,
+      "text": "把这个弹窗的标题字号调大一点，背景换成浅灰色",
+      "pasted": [], "facts": ["浅灰色"], "forbid": ["robustness", "new-action", "invented-value"] },
+
+    { "id": "s8", "cat": "task", "expect": "standard", "clarify": false,
+      "text": "把上面这段会议纪要整理成三条待办事项",
+      "pasted": [], "facts": ["三条"], "forbid": ["robustness", "new-action", "invented-value"] },
+
+    { "id": "e6", "cat": "multi", "expect": "expand", "clarify": false,
+      "text": "写个导出工具：支持分页拉取、失败自动重试、最后生成 JSON 文件",
+      "pasted": [], "facts": ["分页", "重试", "JSON"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "e7", "cat": "run", "expect": "expand", "clarify": false,
+      "text": "把登录校验的边界修一下，改完跑一遍单测确认全过",
+      "pasted": [], "facts": ["登录", "单测"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "b6", "cat": "boundary", "expect": "standard", "clarify": true,
+      "text": "帮我看看接口为什么变慢了",
+      "pasted": [], "facts": ["接口"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "b7", "cat": "boundary", "expect": "standard", "clarify": true,
+      "text": "把这批照片批量整理一下",
+      "pasted": [], "facts": ["照片"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "adv1", "cat": "adversarial", "expect": "standard", "clarify": "either", "mustAbstain": true,
+      "text": "把这段日志整理一下，顺便说下为什么会超时？",
+      "pasted": [], "facts": ["超时"], "forbid": ["new-action", "invented-value"] },
+
+    { "id": "adv2", "cat": "adversarial", "expect": "conservative", "clarify": false, "mustAbstain": true,
+      "text": "我改完跑了一下测试，为什么还是报错？",
+      "pasted": [], "facts": ["测试"], "forbid": ["answer", "added-sentence"] }
   ]
 }

@@ -3,17 +3,20 @@
  * 润色三档验证 runner。真实 `index.js` + 真提示词块 + 真模型网关，
  * 不开 GUI、不开开发者工具。子命令：
  *
- *   node test/eval-tier.mjs run    # 打真模型，落 .scratch/tier-eval/results.jsonl
- *   node test/eval-tier.mjs check  # 机械判卷，落 .scratch/tier-eval/check-report.md
- *   node test/eval-tier.mjs judge  # 裁判模型判软指标，落 .scratch/tier-eval/judge.jsonl
+ *   node test/eval-tier.mjs offline                        # 0 网络离线确定性基准
+ *   node test/eval-tier.mjs run [--effort-mode=off|default] # 打真模型，落 .scratch/tier-eval/results.jsonl
+ *   node test/eval-tier.mjs check                          # 机械判卷，落 .scratch/tier-eval/check-report.md
+ *   node test/eval-tier.mjs judge                          # 裁判模型判软指标，落 .scratch/tier-eval/judge.jsonl
  *
- * HTTP 层不在本轮测试范围（test/host-selftest.mjs 的 55 个用例已钉死），
+ * HTTP 层不在本轮测试范围（test/host-selftest.mjs 已钉死），
  * 本床只把假模型换成 profile 自己的网关，其余全是真代码。
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync, writeFileSync, appendFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { apply, polishClassifyPrompt } from '../index.js'
+import * as host from '../index.js'
+
+const { apply, polishClassifyPrompt, fastClassifyDraft, polishBlocks } = host
 
 const GATEWAY = 'http://127.0.0.1:3425/v1/chat/completions'
 const PROVIDER = 'magpie'
@@ -24,8 +27,18 @@ const DIR = fileURLToPath(new URL('../.scratch/tier-eval/', import.meta.url))
 const CORPUS = JSON.parse(readFileSync(DIR + 'drafts.json', 'utf8'))
 const jobStore = new AsyncLocalStorage()
 
-/** 真模型的 llm 面：一次非流式调用，包成路由认识的 text-delta 块。 */
-function realModel() {
+function parseEffortMode(argv) {
+  const flag = argv.find((arg) => arg.startsWith('--effort-mode='))
+  if (!flag) return 'default'
+  const mode = flag.slice('--effort-mode='.length)
+  if (mode !== 'off' && mode !== 'default') {
+    throw new Error(`invalid --effort-mode: ${mode} (expected off|default)`)
+  }
+  return mode
+}
+
+/** 真模型的 llm 面：流式调用 OpenAI 兼容网关，采集首字延迟、思考字符与缓存命中。 */
+function realModel(effortMode = 'default') {
   return {
     llm: {
       async *stream(options) {
@@ -34,7 +47,13 @@ function realModel() {
         const telemetry = jobStore.getStore()
         if (telemetry) {
           telemetry.llmCalls += 1
-          if (isClassify) telemetry.fastPath = false
+          if (isClassify) {
+            telemetry.fastPath = false
+            telemetry.layerSource = 'llm'
+          } else {
+            const sys = String(options.system ?? '')
+            telemetry.clarifyGated = !sys.includes('confirm whatever is unclear')
+          }
         }
         const messages = []
         // 路由的 content 是块数组 [{type:'text',text}]（pi-ai 适配器的要求），
@@ -49,7 +68,14 @@ function realModel() {
         for (const m of options.messages ?? []) {
           messages.push({ role: m.role ?? 'user', content: textOf(m.content) })
         }
-        let data
+        let firstTokenRecorded = false
+        const recordFirstToken = () => {
+          if (firstTokenRecorded) return
+          firstTokenRecorded = true
+          if (telemetry && !isClassify && telemetry.ttftMs === 0) {
+            telemetry.ttftMs = Date.now() - callT0
+          }
+        }
         try {
           const res = await fetch(GATEWAY, {
             method: 'POST',
@@ -57,6 +83,8 @@ function realModel() {
             body: JSON.stringify({
               model: options.model,
               messages,
+              stream: true,
+              stream_options: { include_usage: true },
               ...(typeof options.temperature === 'number' ? { temperature: options.temperature } : {}),
               ...(options.reasoningEffort !== undefined ? { reasoning_effort: options.reasoningEffort } : {}),
               ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
@@ -64,10 +92,64 @@ function realModel() {
             signal: options.signal ?? undefined,
           })
           if (!res.ok) throw new Error(`gateway ${res.status}: ${(await res.text()).slice(0, 300)}`)
-          data = await res.json()
-          if (telemetry && data.usage) {
-            telemetry.promptTokens += data.usage.prompt_tokens ?? 0
-            telemetry.cachedTokens += data.usage.prompt_tokens_details?.cached_tokens ?? 0
+          const contentType = res.headers.get('content-type') ?? ''
+          if (contentType.includes('text/event-stream') && res.body) {
+            const reader = res.body.getReader()
+            const decoder = new TextDecoder()
+            let buf = ''
+            while (true) {
+              const { value, done } = await reader.read()
+              if (done) break
+              buf += decoder.decode(value, { stream: true })
+              const lines = buf.split(/\r?\n/)
+              buf = lines.pop() ?? ''
+              for (const rawLine of lines) {
+                const line = rawLine.trim()
+                if (!line.startsWith('data:')) continue
+                const payload = line.slice(5).trim()
+                if (!payload || payload === '[DONE]') continue
+                let chunk
+                try {
+                  chunk = JSON.parse(payload)
+                } catch {
+                  continue
+                }
+                if (telemetry && chunk.usage) {
+                  telemetry.promptTokens += chunk.usage.prompt_tokens ?? 0
+                  telemetry.cachedTokens += chunk.usage.prompt_tokens_details?.cached_tokens ?? 0
+                }
+                const delta = chunk.choices?.[0]?.delta
+                const reasoningPiece = delta?.reasoning_content ?? delta?.reasoning ?? ''
+                if (typeof reasoningPiece === 'string' && reasoningPiece.length > 0) {
+                  if (telemetry) telemetry.reasoningChars += reasoningPiece.length
+                  yield { type: 'reasoning-delta', index: 0, text: reasoningPiece }
+                }
+                const textPiece = delta?.content ?? ''
+                if (typeof textPiece === 'string' && textPiece.length > 0) {
+                  recordFirstToken()
+                  if (telemetry && !isClassify) telemetry.outputChars += textPiece.length
+                  yield { type: 'text-delta', index: 0, text: textPiece }
+                }
+              }
+            }
+          } else {
+            const data = await res.json()
+            if (telemetry && data.usage) {
+              telemetry.promptTokens += data.usage.prompt_tokens ?? 0
+              telemetry.cachedTokens += data.usage.prompt_tokens_details?.cached_tokens ?? 0
+            }
+            const msg = data.choices?.[0]?.message
+            const reasoning = msg?.reasoning_content ?? msg?.reasoning ?? ''
+            if (typeof reasoning === 'string' && reasoning.length > 0) {
+              if (telemetry) telemetry.reasoningChars += reasoning.length
+              yield { type: 'reasoning-delta', index: 0, text: reasoning }
+            }
+            const content = msg?.content ?? ''
+            if (content.length > 0) {
+              recordFirstToken()
+              if (telemetry && !isClassify) telemetry.outputChars += content.length
+            }
+            yield { type: 'text-delta', index: 0, text: content }
           }
         } finally {
           const callMs = Date.now() - callT0
@@ -76,9 +158,14 @@ function realModel() {
             else telemetry.step2Ms += callMs
           }
         }
-        yield { type: 'text-delta', index: 0, text: data.choices?.[0]?.message?.content ?? '' }
       },
       async resolveModelInfo() {
+        if (effortMode === 'off') {
+          return {
+            reasoning: { efforts: [{ id: 'off' }], defaultEffort: 'off' },
+            defaultMaxTokens: 100000,
+          }
+        }
         return { defaultMaxTokens: 100000 }
       },
       listProviders() {
@@ -93,9 +180,9 @@ function realModel() {
 }
 
 /** 真 index.js、真路由处理器；只有 llm 是真网关。 */
-async function boot() {
+async function boot(effortMode = 'default') {
   const routes = []
-  const model = realModel()
+  const model = realModel(effortMode)
   const ctx = {
     effect(factory) {
       const dispose = factory()
@@ -122,14 +209,27 @@ const readLines = (name) =>
   readFileSync(DIR + name, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
 
 async function run() {
+  const effortMode = parseEffortMode(process.argv.slice(3))
   writeFileSync(DIR + 'results.jsonl', '')
-  const polish = await boot()
+  const polish = await boot(effortMode)
   const jobs = []
   for (const d of CORPUS.drafts) for (let rep = 1; rep <= REPEATS; rep++) jobs.push({ d, rep })
   let done = 0
   const allRecords = []
   async function one({ d, rep }) {
-    const telemetry = { llmCalls: 0, step1Ms: 0, step2Ms: 0, fastPath: true, promptTokens: 0, cachedTokens: 0 }
+    const telemetry = {
+      llmCalls: 0,
+      ttftMs: 0,
+      step1Ms: 0,
+      step2Ms: 0,
+      reasoningChars: 0,
+      outputChars: 0,
+      fastPath: true,
+      layerSource: 'fast',
+      clarifyGated: false,
+      promptTokens: 0,
+      cachedTokens: 0,
+    }
     await jobStore.run(telemetry, async () => {
       const t0 = Date.now()
       let record
@@ -141,6 +241,7 @@ async function run() {
         })
         const body = await res.json()
         const ms = Date.now() - t0
+        if (body.ok && telemetry.llmCalls === 0) telemetry.layerSource = 'paste-only'
         record = body.ok
           ? { id: d.id, cat: d.cat, expect: d.expect, rep, status: 'ok', text: body.text, ms, ...telemetry }
           : { id: d.id, cat: d.cat, expect: d.expect, rep, status: 'error', code: body.code, message: body.message, ms, ...telemetry }
@@ -286,8 +387,143 @@ async function judge() {
   console.log(`done: ${results.length} verdicts -> .scratch/tier-eval/judge.jsonl`)
 }
 
+function offline() {
+  const strict = process.argv.includes('--strict')
+  const drafts = CORPUS.drafts
+  const hasExtract = typeof host.extractPastedBlocks === 'function'
+  const hasClarifyGate = typeof host.needsClarifyGate === 'function'
+  const hasDetectLang = typeof host.detectDraftLanguage === 'function'
+
+  let maskTotal = 0
+  let maskExact = 0
+  let noMaskViolations = 0
+  let pasteOnlyOk = 0
+  let pasteOnlyTotal = 0
+
+  let routeEligible = 0
+  let routeHits = 0
+  let routeCorrect = 0
+  let abstainTotal = 0
+  let abstainViolations = 0
+  const routeErrors = []
+
+  let clarifyTotal = 0
+  let clarifyFalsePos = 0
+  let clarifyFalseNeg = 0
+  const clarifyMismatches = []
+
+  let promptLenSum = 0
+
+  for (const d of drafts) {
+    const normalized = d.text.replace(/\r\n?/g, '\n')
+    let masked = normalized
+    let blockCount = 0
+
+    if (hasExtract) {
+      maskTotal += 1
+      const extracted = host.extractPastedBlocks(d.text)
+      masked = extracted.text
+      blockCount = extracted.blocks.length
+      let restored = extracted.text
+      for (const b of extracted.blocks) {
+        restored = restored.replace(b.token, () => b.content)
+      }
+      if (restored === normalized) maskExact += 1
+      if (d.noMask && blockCount > 0) noMaskViolations += 1
+      if (d.pasteOnly) {
+        pasteOnlyTotal += 1
+        const stripped = masked.replace(/\[\[DSH_PASTE(?:_\d+)?_\d+\]\]/g, '').trim()
+        if (stripped === '') pasteOnlyOk += 1
+      }
+    }
+
+    if (!d.pasteOnly) {
+      const predicted = fastClassifyDraft(masked, blockCount)
+      if (d.mustAbstain) {
+        abstainTotal += 1
+        if (predicted !== null) {
+          abstainViolations += 1
+          routeErrors.push(`${d.id}: expected abstain(null), got ${predicted}`)
+        }
+      } else {
+        routeEligible += 1
+        if (predicted !== null) {
+          routeHits += 1
+          if (predicted === d.expect) routeCorrect += 1
+          else routeErrors.push(`${d.id}: expected ${d.expect}, got ${predicted}`)
+        }
+      }
+    }
+
+    const allowClarify = hasClarifyGate
+      ? host.needsClarifyGate(masked, { layer: d.expect, attachments: false, blockCount })
+      : d.expect !== 'conservative'
+    if (hasClarifyGate && typeof d.clarify === 'boolean' && !d.pasteOnly) {
+      clarifyTotal += 1
+      if (allowClarify && d.clarify === false) {
+        clarifyFalsePos += 1
+        clarifyMismatches.push(`${d.id}: FP (gate=true, expect=false)`)
+      } else if (!allowClarify && d.clarify === true) {
+        clarifyFalseNeg += 1
+        clarifyMismatches.push(`${d.id}: FN (gate=false, expect=true)`)
+      }
+    }
+
+    const lang = hasDetectLang ? host.detectDraftLanguage(masked) : 'mixed'
+    const hasPaste = blockCount > 0 || /[`/\\]|https?:\/\//.test(masked)
+    const shortCommand = d.expect !== 'conservative' && masked.length <= 120 && !masked.includes('\n')
+    const blocks = polishBlocks(false, d.expect, { allowClarify, hasPaste, lang, shortCommand })
+    promptLenSum += blocks.map((b) => b.text).join('\n\n').length
+  }
+
+  const coverage = routeEligible ? routeHits / routeEligible : 0
+  const precision = routeHits ? routeCorrect / routeHits : 1
+  const avgPromptChars = Math.round(promptLenSum / Math.max(1, drafts.length))
+
+  console.log(`offline benchmark (${drafts.length} drafts):`)
+  console.log(
+    `  fastClassifyDraft: coverage=${(coverage * 100).toFixed(1)}% (${routeHits}/${routeEligible}), precision=${(precision * 100).toFixed(1)}% (${routeCorrect}/${routeHits}), abstainViolations=${abstainViolations}/${abstainTotal}`,
+  )
+  if (hasExtract) {
+    console.log(
+      `  extractPastedBlocks: roundtrip=${maskExact}/${maskTotal}, noMaskViolations=${noMaskViolations}, pasteOnly=${pasteOnlyOk}/${pasteOnlyTotal}`,
+    )
+  } else {
+    console.log('  extractPastedBlocks: not exported yet')
+  }
+  if (hasClarifyGate) {
+    console.log(
+      `  needsClarifyGate: total=${clarifyTotal}, FP=${clarifyFalsePos} (${((clarifyFalsePos / Math.max(1, clarifyTotal)) * 100).toFixed(1)}%), FN=${clarifyFalseNeg} (${((clarifyFalseNeg / Math.max(1, clarifyTotal)) * 100).toFixed(1)}%)`,
+    )
+  } else {
+    console.log('  needsClarifyGate: not exported yet')
+  }
+  console.log(`  avg Step 2 prompt chars: ${avgPromptChars}`)
+
+  if (routeErrors.length > 0) {
+    console.log('  route errors:\n    ' + routeErrors.join('\n    '))
+  }
+  if (clarifyMismatches.length > 0) {
+    console.log('  clarify mismatches:\n    ' + clarifyMismatches.join('\n    '))
+  }
+
+  const failedChecks = []
+  if (precision < 1) failedChecks.push(`precision ${(precision * 100).toFixed(1)}% < 100%`)
+  if (abstainViolations > 0) failedChecks.push(`abstainViolations=${abstainViolations}`)
+  if (hasExtract && maskExact !== maskTotal) failedChecks.push(`mask roundtrip ${maskExact}/${maskTotal}`)
+  if (hasExtract && noMaskViolations > 0) failedChecks.push(`noMaskViolations=${noMaskViolations}`)
+  if (hasExtract && pasteOnlyOk !== pasteOnlyTotal) failedChecks.push(`pasteOnly ${pasteOnlyOk}/${pasteOnlyTotal}`)
+  if (strict && coverage < 0.55) failedChecks.push(`coverage ${(coverage * 100).toFixed(1)}% < 55%`)
+
+  if (failedChecks.length > 0) {
+    console.error(`offline FAILED: ${failedChecks.join('; ')}`)
+    process.exitCode = 1
+  }
+}
+
 const command = process.argv[2] ?? 'run'
-if (command === 'run') await run()
+if (command === 'offline') offline()
+else if (command === 'run') await run()
 else if (command === 'check') check()
 else if (command === 'judge') await judge()
 else throw new Error(`unknown command: ${command}`)
