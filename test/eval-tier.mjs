@@ -30,6 +30,12 @@ function realModel() {
     llm: {
       async *stream(options) {
         const callT0 = Date.now()
+        const isClassify = options.system === polishClassifyPrompt()
+        const telemetry = jobStore.getStore()
+        if (telemetry) {
+          telemetry.llmCalls += 1
+          if (isClassify) telemetry.fastPath = false
+        }
         const messages = []
         // 路由的 content 是块数组 [{type:'text',text}]（pi-ai 适配器的要求），
         // 打 OpenAI 兼容网关要压平成纯文本。
@@ -43,33 +49,31 @@ function realModel() {
         for (const m of options.messages ?? []) {
           messages.push({ role: m.role ?? 'user', content: textOf(m.content) })
         }
-        const res = await fetch(GATEWAY, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            model: options.model,
-            messages,
-            ...(typeof options.temperature === 'number' ? { temperature: options.temperature } : {}),
-            ...(options.reasoningEffort !== undefined ? { reasoning_effort: options.reasoningEffort } : {}),
-            ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
-          }),
-          signal: options.signal ?? undefined,
-        })
-        if (!res.ok) throw new Error(`gateway ${res.status}: ${(await res.text()).slice(0, 300)}`)
-        const data = await res.json()
-        const callMs = Date.now() - callT0
-        const telemetry = jobStore.getStore()
-        if (telemetry) {
-          telemetry.llmCalls += 1
-          if (options.system === polishClassifyPrompt()) {
-            telemetry.step1Ms += callMs
-            telemetry.fastPath = false
-          } else {
-            telemetry.step2Ms += callMs
-          }
-          if (data.usage) {
+        let data
+        try {
+          const res = await fetch(GATEWAY, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              model: options.model,
+              messages,
+              ...(typeof options.temperature === 'number' ? { temperature: options.temperature } : {}),
+              ...(options.reasoningEffort !== undefined ? { reasoning_effort: options.reasoningEffort } : {}),
+              ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
+            }),
+            signal: options.signal ?? undefined,
+          })
+          if (!res.ok) throw new Error(`gateway ${res.status}: ${(await res.text()).slice(0, 300)}`)
+          data = await res.json()
+          if (telemetry && data.usage) {
             telemetry.promptTokens += data.usage.prompt_tokens ?? 0
             telemetry.cachedTokens += data.usage.prompt_tokens_details?.cached_tokens ?? 0
+          }
+        } finally {
+          const callMs = Date.now() - callT0
+          if (telemetry) {
+            if (isClassify) telemetry.step1Ms += callMs
+            else telemetry.step2Ms += callMs
           }
         }
         yield { type: 'text-delta', index: 0, text: data.choices?.[0]?.message?.content ?? '' }
@@ -168,7 +172,7 @@ async function run() {
   const pct = (p) => times[Math.min(times.length - 1, Math.floor((times.length - 1) * p))] ?? 0
   const avg = (arr) => (arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0)
   const timeouts = allRecords.filter((r) => r.code === 'timeout').length
-  const fastPaths = allRecords.filter((r) => r.fastPath).length
+  const fastPaths = allRecords.filter((r) => r.status === 'ok' && r.fastPath).length
   const avgCalls = allRecords.length
     ? (allRecords.reduce((a, r) => a + r.llmCalls, 0) / allRecords.length).toFixed(2)
     : '0.00'

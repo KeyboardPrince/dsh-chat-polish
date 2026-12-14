@@ -814,7 +814,7 @@ export function fastClassifyDraft(maskedText, blockCount = 0) {
     trailingPasteCount += 1
   }
   const prose = lines.join('\n').trim()
-  if (prose === '' || /[。.;；?!？！]\s*\S/.test(prose)) return null
+  if (prose === '' || prose.includes('\n') || /[。.;；?!？！]\s*\S/.test(prose)) return null
 
   if (!FAST_ACTION_VERB_RE.test(prose)) {
     if (trailingPasteCount === 0) {
@@ -824,7 +824,7 @@ export function fastClassifyDraft(maskedText, blockCount = 0) {
       ) {
         return 'conservative'
       }
-    } else if (blockCount > 0 && !prose.includes('\n')) {
+    } else if (blockCount > 0) {
       if (/(?:是什么意思|是啥意思|是不是有问题)[?？:：]?$/.test(prose)) {
         return 'conservative'
       }
@@ -837,7 +837,7 @@ export function fastClassifyDraft(maskedText, blockCount = 0) {
     (/(?:改完|加完|调完|写完|然后|并|，|,)\s*(?:跑|运行|执行)(?:一下|下|一遍|个)?\s*(?:测试|单测|lint|基准|示例|验证)/.test(
       prose,
     ) ||
-      /^(?:跑|运行)(?:一下|下|一遍)\s*(?:测试|单测|lint)\b/.test(prose) ||
+      /^(?:跑|运行)(?:一下|下|一遍)\s*(?:测试|单测|lint\b)/.test(prose) ||
       /\b(?:and\s+)?run\s+(?:the\s+)?(?:tests?|lint|benchmark)\b/i.test(prose))
   ) {
     return 'expand'

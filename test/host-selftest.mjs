@@ -1125,6 +1125,8 @@ describe('polish route', () => {
     assert.equal(fastClassifyDraft('改完跑一下测试确认没问题', 0), 'expand')
     assert.equal(fastClassifyDraft('把依赖升到最新，然后跑一遍测试', 0), 'expand')
     assert.equal(fastClassifyDraft('给这个 CLI 加 --dry-run，加完跑一遍示例确认输出对', 0), 'expand')
+    assert.equal(fastClassifyDraft('跑一下测试', 0), 'expand')
+    assert.equal(fastClassifyDraft('跑一下单测', 0), 'expand')
     assert.equal(fastClassifyDraft('跑一下 lint 看还有啥问题', 0), 'expand')
     assert.equal(fastClassifyDraft('Fix the CSV parser and run the tests', 0), 'expand')
 
@@ -1135,6 +1137,8 @@ describe('polish route', () => {
       '把这个 JSON 里的 timeout 改成 30 秒：\n[[DSH_PASTE_0]]',
       '把这段日志整理一下，顺便说下为什么会超时？',
       '我改完跑了一下测试，为什么还是报错？',
+      '删掉多余的日志\n为什么 CI 上第二次构建没有走缓存？',
+      '我只是顺口问下，别动代码\n改完跑一下测试确认没问题',
       'What is the difference between map and flatMap? Also generate a benchmark script?',
     ]) {
       assert.equal(fastClassifyDraft(draft, draft.includes('DSH_PASTE') ? 1 : 0), null, `must not fast-path: ${draft}`)
