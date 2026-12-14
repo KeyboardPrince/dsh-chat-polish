@@ -161,6 +161,7 @@ window.__ModuleLoader__.load({
       notifyRef.current = notify
       const inputRef = useRef(null)
       const actionsRef = useRef(null)
+      const bypassedDraftRef = useRef(null)
       actionsRef.current = inputActions
       const activeWatch = busy || undo !== null
       const draftSignal = useInput((s) => {
@@ -204,7 +205,10 @@ window.__ModuleLoader__.load({
       // again: manual edits arrive here as a draft change, another polish
       // clears it below, and a send empties the draft.
       useEffect(() => {
-        if (undo !== null && draft !== undo.polished) setUndo(null)
+        if (undo !== null && draft !== undo.polished) {
+          if (draft === undo.before) bypassedDraftRef.current = undo.before
+          setUndo(null)
+        }
       }, [draft, undo])
 
       // Replace the whole draft through the action face's span insert, which
@@ -246,6 +250,7 @@ window.__ModuleLoader__.load({
           return
         }
         const snapshot = text
+        const shouldBypass = bypassedDraftRef.current === snapshot
         const controller = new AbortController()
         const inFlight = { snapshot, controller, reason: null }
         inFlightRef.current = inFlight
@@ -264,6 +269,7 @@ window.__ModuleLoader__.load({
               inputRef.current.attachmentIds.length > 0
                 ? { attachments: true }
                 : {}),
+              ...(shouldBypass ? { bypassCache: true } : {}),
               ...(selection == null
                 ? {}
                 : {
@@ -301,6 +307,7 @@ window.__ModuleLoader__.load({
             return
           }
           replaceDraft(polished)
+          if (shouldBypass) bypassedDraftRef.current = null
           setUndo({ before: snapshot, polished })
         } catch (error) {
           if (controller.signal.aborted) {
@@ -318,6 +325,7 @@ window.__ModuleLoader__.load({
 
       const undoPolish = useCallback(() => {
         if (undo === null) return
+        bypassedDraftRef.current = undo.before
         replaceDraft(undo.before)
         notifyRef.current?.('info', t ? t('polishUndone') : 'undone')
         setUndo(null)

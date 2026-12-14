@@ -32,6 +32,8 @@
  * @module dsh-chat-polish
  */
 
+import { createHash } from 'node:crypto'
+
 /** Services this plugin hard-depends on. */
 export const inject = ['connection']
 
@@ -338,6 +340,29 @@ const EMPTY_EFFORT_TTL_MS = 600_000
 const MAX_EMPTY_EFFORT_ENTRIES = 64
 const CAPABILITIES_TTL_MS = 300_000
 const MAX_CAPABILITIES_ENTRIES = 64
+const MAX_CACHE_ENTRIES = 32
+const POLISH_CACHE_TTL_MS = 1_800_000
+
+function getCachedPolish(cache, key, now = Date.now()) {
+  const entry = cache.get(key)
+  if (entry === undefined) return null
+  if (now >= entry.expiresAt) {
+    cache.delete(key)
+    return null
+  }
+  cache.delete(key)
+  cache.set(key, entry)
+  return entry.text
+}
+
+function setCachedPolish(cache, key, text, now = Date.now()) {
+  if (cache.has(key)) {
+    cache.delete(key)
+  } else if (cache.size >= MAX_CACHE_ENTRIES) {
+    cache.delete(cache.keys().next().value)
+  }
+  cache.set(key, { text, expiresAt: now + POLISH_CACHE_TTL_MS })
+}
 
 function isEffortBypassed(map, key, now = Date.now()) {
   const expiresAt = map.get(key)
@@ -1025,7 +1050,14 @@ function readPolishRequest(request) {
         }
         attachments = body.attachments
       }
-      return { text: body.text, selection, attachments }
+      let bypassCache = false
+      if (body.bypassCache !== undefined && body.bypassCache !== null) {
+        if (typeof body.bypassCache !== 'boolean') {
+          throw badRequest('"bypassCache" must be a boolean')
+        }
+        bypassCache = body.bypassCache
+      }
+      return { text: body.text, selection, attachments, bypassCache }
     })
 }
 
@@ -1160,8 +1192,10 @@ async function polishDraft(
     selection,
     attachments,
     polishModel = null,
+    bypassCache = false,
     emptyEffortRoutes = null,
     capabilitiesCache = null,
+    polishCache = null,
     timeoutMs = EDIT_TIMEOUT_MS,
   },
   signal = null,
@@ -1169,8 +1203,12 @@ async function polishDraft(
   // A pinned polish model outranks EVERYTHING the request says: the session's
   // model is ignored. A route no longer registered fails loudly — never a
   // silent fallback to some other model.
-  let picked = selection ?? llmCtx.agentDefaultModel.currentSelection()
-  let capabilities = null
+  const picked = polishModel ?? selection ?? llmCtx.agentDefaultModel.currentSelection()
+  const provider = picked?.provider
+  const model = picked?.model
+  if (typeof provider !== 'string' || typeof model !== 'string') {
+    throw failed('no model is selected in this profile', 'unavailable')
+  }
   if (polishModel !== null) {
     const providers = llmCtx.llm.listProviders() ?? []
     if (!providers.some((entry) => entry?.id === polishModel.provider)) {
@@ -1179,6 +1217,28 @@ async function polishDraft(
         'model-unavailable',
       )
     }
+  }
+
+  const cacheKey = polishCache
+    ? createHash('sha256')
+        .update(`${provider}\0${model}\0${attachments === true ? '1' : '0'}\0${text}`)
+        .digest('hex')
+    : null
+  if (!bypassCache && polishCache && cacheKey) {
+    const cachedText = getCachedPolish(polishCache, cacheKey)
+    if (cachedText !== null) {
+      if (polishModel !== null && !(await isModelListed(llmCtx, polishModel.provider, polishModel.model))) {
+        throw failed(
+          `the configured polish model "${polishModel.provider}/${polishModel.model}" is no longer available`,
+          'model-unavailable',
+        )
+      }
+      return cachedText
+    }
+  }
+
+  let capabilities = null
+  if (polishModel !== null) {
     const pinnedKey = `${polishModel.provider}\0${polishModel.model}`
     const cachedPinned = readCachedCapabilities(capabilitiesCache, pinnedKey)
     if (cachedPinned !== null) {
@@ -1203,12 +1263,6 @@ async function polishDraft(
       if (resolved.ok) writeCachedCapabilities(capabilitiesCache, pinnedKey, resolved)
       capabilities = resolved
     }
-    picked = polishModel
-  }
-  const provider = picked?.provider
-  const model = picked?.model
-  if (typeof provider !== 'string' || typeof model !== 'string') {
-    throw failed('no model is selected in this profile', 'unavailable')
   }
 
   // Always turn off thinking (or fall back to minimal/low) when supported,
@@ -1278,6 +1332,7 @@ async function polishDraft(
   if (wrapper !== null) {
     throw failed(`the model replied about the draft instead of polishing it: ${wrapper}`, 'model-output')
   }
+  if (polishCache && cacheKey) setCachedPolish(polishCache, cacheKey, cleaned)
   return cleaned
 }
 
@@ -1301,11 +1356,13 @@ export function apply(ctx, config, options = {}) {
   let modelServices = null
   const emptyEffortRoutes = new Map()
   const capabilitiesCache = new Map()
+  const polishCache = new Map()
 
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
       emptyEffortRoutes.clear()
       capabilitiesCache.clear()
+      polishCache.clear()
     }, 'dsh-chat-polish: caches')
   }
 
@@ -1326,6 +1383,7 @@ export function apply(ctx, config, options = {}) {
       modelServices = llmCtx
       emptyEffortRoutes.clear()
       capabilitiesCache.clear()
+      polishCache.clear()
     })
     // The picker page on the plugin's detail sheet is the only editor for
     // `polishModel`; the generated settings form would duplicate it. Tell the
@@ -1362,7 +1420,7 @@ export function apply(ctx, config, options = {}) {
     fetch: (request) =>
       respond(async () => {
         if (!modelServices) throw failed('model services are not available', 'unavailable')
-        const { text, selection, attachments } = await readPolishRequest(request)
+        const { text, selection, attachments, bypassCache } = await readPolishRequest(request)
         const polished = await polishDraft(
           modelServices,
           {
@@ -1370,8 +1428,10 @@ export function apply(ctx, config, options = {}) {
             selection,
             attachments,
             polishModel: savedPolishModel(),
+            bypassCache,
             emptyEffortRoutes,
             capabilitiesCache,
+            polishCache,
             timeoutMs: editTimeoutMs,
           },
           request?.signal ?? null,
@@ -1433,6 +1493,7 @@ export function apply(ctx, config, options = {}) {
         await editor.edit(entry, (current) => ({ ...current, polishModel: next }))
         emptyEffortRoutes.clear()
         capabilitiesCache.clear()
+        polishCache.clear()
         return json({ ok: true, saved: savedPolishModel() })
       }),
   })

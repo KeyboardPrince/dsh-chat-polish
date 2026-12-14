@@ -767,6 +767,43 @@ describe('composer seat', { skip }, () => {
     assert.equal(fetches, 1, '8001 code points must be rejected client-side')
     icon.unmountIcon()
   })
+
+  it('sends bypassCache: true after undo button or Ctrl+Z, and retains it if the retry fails', async () => {
+    const bodies = []
+    let failNext = false
+    const icon = await mountIcon({
+      draft: '原始草稿',
+      fetchImpl: async (_url, init) => {
+        bodies.push(JSON.parse(init.body))
+        if (failNext) {
+          failNext = false
+          return jsonResponse({ ok: false, code: 'timeout', message: 'timeout' }, 504)
+        }
+        return jsonResponse({ ok: true, text: `润色版本 ${bodies.length}` })
+      },
+    })
+    await icon.clickPolish()
+    await icon.flush()
+    await icon.clickUndo()
+    await icon.flush()
+
+    failNext = true
+    await icon.clickPolish()
+    await icon.flush()
+    assert.equal(bodies[0].bypassCache, undefined)
+    assert.equal(bodies[1].bypassCache, true)
+
+    await icon.clickPolish()
+    await icon.flush()
+    assert.equal(bodies[2].bypassCache, true, 'failed bypass retry keeps bypassCache on next attempt')
+
+    icon.setDraft('原始草稿')
+    await icon.flush()
+    await icon.clickPolish()
+    await icon.flush()
+    assert.equal(bodies[3].bypassCache, true, 'Ctrl+Z restoring pre-polish draft also bypasses cache')
+    icon.unmountIcon()
+  })
 })
 
 describe('bundle model picker', { skip }, () => {

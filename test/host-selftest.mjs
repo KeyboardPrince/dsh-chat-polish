@@ -1076,6 +1076,44 @@ describe('polish route', () => {
     assert.equal(unlisted.calls.length, 0)
     app2.teardown()
   })
+
+  it('serves repeated identical polish requests from the bounded LRU cache unless bypassCache is true, and validates bypassCache', async () => {
+    let seq = 0
+    const model = fakeModel({
+      classifyText: 'STANDARD',
+      onPolish() {
+        seq += 1
+        return `润色版 ${seq}`
+      },
+    })
+    const app = await boot({ model })
+
+    const bad = await postPolish(app.polishRoute(), { text: '帮我改下', bypassCache: 'yes' })
+    assert.equal(bad.status, 400)
+
+    const r1 = await postPolish(app.polishRoute(), { text: '帮我把按钮改成蓝色' })
+    const r2 = await postPolish(app.polishRoute(), { text: '帮我把按钮改成蓝色' })
+    assert.equal(r1.body.text, '润色版 1')
+    assert.equal(r2.body.text, '润色版 1')
+    assert.equal(model.polishCalls().length, 1, 'second identical polish hits cache')
+
+    const r3 = await postPolish(app.polishRoute(), { text: '帮我把按钮改成蓝色', bypassCache: true })
+    assert.equal(r3.status, 200)
+    assert.equal(r3.body.text, '润色版 2')
+    assert.equal(model.polishCalls().length, 2, 'bypassCache forces a fresh model call')
+
+    const r4 = await postPolish(app.polishRoute(), { text: '帮我把按钮改成蓝色' })
+    assert.equal(r4.body.text, '润色版 2', 'fresh bypassCache result updates the cache entry')
+    assert.equal(model.polishCalls().length, 2)
+
+    for (let i = 0; i < 32; i += 1) {
+      await postPolish(app.polishRoute(), { text: `帮我改第 ${i} 条` })
+    }
+    const callsBeforeEvicted = model.polishCalls().length
+    await postPolish(app.polishRoute(), { text: '帮我把按钮改成蓝色' })
+    assert.equal(model.polishCalls().length, callsBeforeEvicted + 1, '33rd distinct entry evicted the oldest')
+    app.teardown()
+  })
 })
 
 describe('polish model picker', () => {
