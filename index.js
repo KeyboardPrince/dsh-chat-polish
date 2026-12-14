@@ -486,7 +486,7 @@ async function resolveModelCapabilities(llmCtx, provider, model) {
  * produced something while the text channel stayed empty is a different failure
  * from silence, and saying which is what makes the error actionable.
  */
-async function runCall(llmCtx, options, signal = null, timeoutMs = EDIT_TIMEOUT_MS) {
+async function runCall(llmCtx, options, signal = null, timeoutMs = EDIT_TIMEOUT_MS, stopWhen = null) {
   if (signal?.aborted) throw failed('the client disconnected', 'unavailable')
   if (timeoutMs <= 0) throw failed('the polish timed out', 'timeout')
   const controller = new AbortController()
@@ -495,14 +495,24 @@ async function runCall(llmCtx, options, signal = null, timeoutMs = EDIT_TIMEOUT_
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   let text = ''
   let reasoning = ''
+  let stoppedEarly = false
   try {
     const stream = llmCtx.llm.stream({ ...options, signal: controller.signal })
     for await (const chunk of stream) {
-      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
-      else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string') reasoning += chunk.text
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+        text += chunk.text
+        if (stopWhen && stopWhen(text)) {
+          stoppedEarly = true
+          controller.abort()
+          break
+        }
+      } else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+        reasoning += chunk.text
+      }
     }
   } catch (error) {
     if (signal?.aborted) throw failed('the client disconnected', 'unavailable')
+    if (stoppedEarly) return { text, reasoning }
     if (controller.signal.aborted) throw failed('the polish timed out', 'timeout')
     throw failed(typeof error?.message === 'string' ? error.message : 'the model call failed', 'unavailable')
   } finally {
@@ -721,6 +731,22 @@ function parseLayer(text) {
   return match ? match[1].toLowerCase() : null
 }
 
+const CLASSIFY_SAMPLE_LIMIT = 1000
+const CLASSIFY_HEAD = 600
+const CLASSIFY_TAIL = 300
+const CLASSIFY_REASONING_MAX_TOKENS = 4096
+
+function sampleDraftForClassify(text) {
+  if (text.length <= CLASSIFY_SAMPLE_LIMIT) return text
+  let headEnd = CLASSIFY_HEAD
+  const headCode = text.charCodeAt(headEnd - 1)
+  if (headCode >= 0xd800 && headCode <= 0xdbff) headEnd -= 1
+  let tailStart = text.length - CLASSIFY_TAIL
+  const tailCode = text.charCodeAt(tailStart)
+  if (tailCode >= 0xdc00 && tailCode <= 0xdfff) tailStart += 1
+  return `${text.slice(0, headEnd)}\n...\n${text.slice(tailStart)}`
+}
+
 /**
  * Step 1 of the two-step polish pipeline: classify the draft into a single
  * layer using the shared deadline and model capabilities. Transport/timeout
@@ -733,7 +759,15 @@ async function classifyDraftLayer(
 ) {
   const remaining = deadline - Date.now()
   if (remaining <= 0) throw failed('the polish timed out', 'timeout')
-  const classifyMaxTokens = capabilities.maxTokens !== undefined ? Math.min(32, capabilities.maxTokens) : 32
+  const thinkingTurnedOff = effectiveEffort !== undefined && effectiveEffort === capabilities.offEffort
+  const classifyMaxTokens = thinkingTurnedOff
+    ? capabilities.maxTokens !== undefined
+      ? Math.min(32, capabilities.maxTokens)
+      : 32
+    : capabilities.maxTokens !== undefined
+      ? Math.min(CLASSIFY_REASONING_MAX_TOKENS, capabilities.maxTokens)
+      : undefined
+  const sampledPrompt = sampleDraftForClassify(prompt)
   const result = await runCall(
     llmCtx,
     {
@@ -741,7 +775,7 @@ async function classifyDraftLayer(
       model,
       system: POLISH_CLASSIFY_SYSTEM,
       temperature: 0,
-      maxTokens: classifyMaxTokens,
+      ...(classifyMaxTokens !== undefined ? { maxTokens: classifyMaxTokens } : {}),
       ...(effectiveEffort !== undefined ? { reasoningEffort: effectiveEffort } : {}),
       messages: [
         {
@@ -749,7 +783,7 @@ async function classifyDraftLayer(
           content: [
             {
               type: 'text',
-              text: `<draft>\n${prompt}\n</draft>\n\nOutput only one word: CONSERVATIVE, STANDARD, or EXPAND.`,
+              text: `<draft>\n${sampledPrompt}\n</draft>\n\nOutput only one word: CONSERVATIVE, STANDARD, or EXPAND.`,
             },
           ],
         },
@@ -757,6 +791,10 @@ async function classifyDraftLayer(
     },
     signal,
     remaining,
+    (t) => {
+      const match = t.match(/\b(CONSERVATIVE|STANDARD|EXPAND)\b/i)
+      return match !== null && t.slice(match.index + match[0].length).trim().length > 0
+    },
   )
   return parseLayer(result.text) ?? 'conservative'
 }

@@ -163,6 +163,7 @@ function fakeModel({
   onPolish = null,
   classifyText = 'STANDARD',
   classifyChunks = null,
+  classifyStream = null,
   throws = null,
   hangAfterFirstChunk = false,
   selection = { provider: 'p', model: 'm' },
@@ -197,6 +198,7 @@ function fakeModel({
       stream(options) {
         calls.push(options)
         const isClassify = options.system === polishClassifyPrompt()
+        if (isClassify && classifyStream) return classifyStream(options)
         const polishIndex = polishCalls().length - 1
         const set = isClassify
           ? (classifyChunks ?? [{ type: 'text-delta', index: 0, text: classifyText }])
@@ -943,6 +945,87 @@ describe('polish route', () => {
     await postRoute(app.route('.config'), '/api/dsh-chat-polish.config', { polishModel: null })
     await postPolish(app.polishRoute(), { text: '帮我改一下第三句' })
     assert.equal(model.polishCalls()[3].reasoningEffort, 'off', 'config save clears empty-effort memory')
+    app.teardown()
+  })
+
+  it('caps Step 1 maxTokens to 32 only when offEffort is actually sent, never starving reasoning or unknown models', async () => {
+    for (const [label, modelInfo, expectedMax] of [
+      ['high/medium only', { reasoning: { efforts: [{ id: 'medium' }, { id: 'high' }], defaultEffort: 'high' }, defaultMaxTokens: 100000 }, 4096],
+      ['low/high fallback', { reasoning: { efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' }, defaultMaxTokens: 100000 }, 4096],
+      ['always-on / empty efforts', { defaultMaxTokens: 100000 }, 4096],
+      ['no metadata', null, undefined],
+    ]) {
+      const model = fakeModel({ classifyText: 'EXPAND', modelInfo })
+      const app = await boot({ model })
+      const { status } = await postPolish(app.polishRoute(), { text: '帮我把这段配置文件改一下' })
+      assert.equal(status, 200, label)
+      assert.equal(model.classifyCalls()[0].maxTokens, expectedMax, label)
+      app.teardown()
+    }
+
+    const model = fakeModel({
+      onPolish(options) {
+        return options.reasoningEffort === 'off' ? '' : '润色结果'
+      },
+    })
+    const app = await boot({ model })
+    await postPolish(app.polishRoute(), { text: '帮我改第一句' })
+    assert.equal(model.classifyCalls()[0].maxTokens, 32)
+    await postPolish(app.polishRoute(), { text: '帮我改第二句' })
+    assert.equal(model.classifyCalls()[1].reasoningEffort, undefined)
+    assert.equal(model.classifyCalls()[1].maxTokens, 4096)
+    app.teardown()
+  })
+
+  it('preserves keep-alive on a clean 1-word Step 1 reply and early-aborts only when trailing text starts rambling', async () => {
+    let cleanAborted = false
+    const cleanModel = fakeModel({
+      classifyStream: async function* ({ signal }) {
+        signal.addEventListener('abort', () => { cleanAborted = true })
+        yield { type: 'text-delta', index: 0, text: 'STANDARD' }
+      },
+    })
+    const app1 = await boot({ model: cleanModel })
+    const res1 = await postPolish(app1.polishRoute(), { text: '把按钮改成蓝色' })
+    assert.equal(res1.status, 200)
+    assert.equal(cleanAborted, false, 'clean 1-word reply must close naturally to preserve keep-alive')
+    app1.teardown()
+
+    let chunksRead = 0
+    let rambleAborted = false
+    const ramblingModel = fakeModel({
+      classifyStream: async function* ({ signal }) {
+        signal.addEventListener('abort', () => { rambleAborted = true })
+        chunksRead += 1
+        yield { type: 'text-delta', index: 0, text: 'STANDARD' }
+        chunksRead += 1
+        yield { type: 'text-delta', index: 0, text: '\nExplanation that wastes tokens' }
+        chunksRead += 1
+        yield { type: 'text-delta', index: 0, text: ' and should never be read.' }
+      },
+    })
+    const app2 = await boot({ model: ramblingModel })
+    const res2 = await postPolish(app2.polishRoute(), { text: '把按钮改成蓝色' })
+    assert.equal(res2.status, 200)
+    assert.equal(chunksRead, 2, 'aborts immediately on the first rambling chunk')
+    assert.equal(rambleAborted, true)
+    app2.teardown()
+  })
+
+  it('samples head and tail of drafts over 1000 chars without splitting UTF-16 surrogate pairs', async () => {
+    const longDraft = '请帮我修改这段配置：' + 'a'.repeat(589) + '😀' + '填充内容'.repeat(300) + '😀' + 'b'.repeat(299)
+    const model = fakeModel({ classifyText: 'EXPAND' })
+    const app = await boot({ model })
+    await postPolish(app.polishRoute(), { text: longDraft })
+    const classifyUser = model.classifyCalls()[0].messages[0].content[0].text
+    assert.ok(classifyUser.length < 1100)
+    assert.ok(classifyUser.includes('请帮我修改这段配置：'))
+    assert.ok(classifyUser.includes('b'.repeat(50)))
+    assert.equal(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(classifyUser),
+      false,
+      'sliced draft must contain no lone surrogates',
+    )
     app.teardown()
   })
 })
