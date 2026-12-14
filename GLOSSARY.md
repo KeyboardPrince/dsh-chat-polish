@@ -7,23 +7,27 @@ draft into a clearer version of itself, and the plugin remembers nothing.
 
 **AI 润色 / Polish**:
 One click on the composer's sparkle icon that rewrites the chat draft into a
-clear, complete message and replaces the draft in place. The model and 思考档位
-come from the session's model selection, not from a picker of its own.
+clear, complete message and replaces the draft in place. By default it follows
+the session's model selection (or the optional `polishModel` configured on the
+plugin's detail page), and always requests no-thinking / lightweight 思考档位
+when supported instead of inheriting the conversation's thinking effort.
 _Avoid_: AI 修改（that is the prompt editor's rewrite）、优化输入、改写
 
 **润色档 / Polish layer**:
 How much a polish may add, in three steps: 保守 (`conservative`), 标准
-(`standard`) and 扩写 (`expand`). The model picks one inside the same call by
-reading the draft, so the user never chooses and nothing is remembered: there is
-no menu and no stored preference.
+(`standard`) and 扩写 (`expand`). Clear drafts are routed locally to a single
+layer; ambiguous drafts self-select a layer via a single-pass `[C]`/`[S]`/`[E]`
+prefix (stripped before landing), so the user never chooses and nothing is
+remembered: there is no menu and no stored layer preference.
 _Avoid_: 润色模式、选档、档位设置、level
 
 **标准档 / Standard**:
 The middle 档, between 保守 and 扩写: it restructures like 保守 and may also state
 the output form (the format the result should take, where it goes), but adds none
 of the robustness requirements 扩写 allows — no edge cases, error handling or
-verification. The prompt describes all three 档 in one router block; there are no
-per-档 blocks any more.
+verification. Each layer has its own isolated rule block stacked behind the
+shared KV-cache prefix (with a compact single-pass auto-route block for the
+ambiguous tail).
 _Avoid_: 中间档、默认档、标准层、润色层
 
 **润色稿 / Polished draft**:

@@ -5,10 +5,12 @@ Guidance for AI agents working in this repository.
 ## What this repo is
 
 `dsh-chat-polish`, a DeepSeek Harness bundle. It adds an **AI 润色** seat
-to the chat composer: one click classifies the draft's layer via a fast
-decision-tree call and then rewrites the draft in place using that single
-layer's isolated prompt. It was split out of `dsh-prompt-editor`, which
-used to carry both this feature and the global-prompt editor.
+to the chat composer: one click routes clear drafts locally in under a
+millisecond and rewrites them in place using that single layer's isolated
+prompt, while ambiguous drafts fall back to single-pass prefix-committed
+routing (`[C]`/`[S]`/`[E]`, with `routingMode: 'two-step'` kept for A/B eval).
+It was split out of `dsh-prompt-editor`, which used to carry both this feature
+and the global-prompt editor.
 
 - `index.js` — Host half: the polish route (`.polish`), the polish rule sets and
   the model-call core.
@@ -32,8 +34,10 @@ re-measure there and copy the update here in the same change.
 Run the tests first, so you know whether a failure is yours:
 
 ```bash
-npm run test:host   # Host suite; needs no dependencies
-npm test            # Host + Client; needs `npm install` first
+npm run test:host                                        # Host suite; needs no dependencies
+npm test                                                 # Host + Client; needs `npm install` first
+node test/eval-tier.mjs offline --strict                 # Offline router/paste/clarify benchmark (default)
+node test/eval-tier.mjs offline --corpus=blind --strict  # Offline benchmark (126-draft blind holdout)
 ```
 
 Constraints that are deliberate, not accidents. Read the surrounding comments
@@ -49,15 +53,18 @@ before "fixing" any of them:
   bounds what the button sends and what the route will hand back, so a polish
   that legitimately expanded is not rejected by a smaller limit hiding behind it.
 - **思考档位 ids belong to the model, never to a list here.** Polish always
-  requests the model's own no-thinking switch (`off` / `none` / `disabled`, as
-  declared by `resolveModelInfo`) when available, otherwise falls back to
-  `minimal` / `low` if advertised, and leaves the field unset (model default)
-  otherwise; it never forwards the session's thinking effort, so polish stays
-  fast and cannot carry a stale or unsupported effort id into the call.
+  requests the model's own no-thinking switch (`off` / `none` / `disabled` /
+  `disable` / `false` / `0` / `no`, matched case-insensitively against
+  `resolveModelInfo`) when available, otherwise falls back to lightweight
+  efforts (`minimal` / `low` / `xlow` / `fast` / `instant`) if advertised, and
+  leaves the field unset (model default) otherwise; it never forwards the
+  session's thinking effort, so polish stays fast and cannot carry a stale or
+  unsupported effort id into the call.
 - **The polish system prompt is the contract.** Every rule the result must obey
-  lives in the stacked blocks, and `polishChatWrapper` is the code-level net
-  under them for the chat-reply failure mode. Adding a rule means adding it to a
-  block, not to a caller.
+  lives in the stacked KV-prefix-aligned blocks, and `polishChatWrapper`,
+  `fixPerspectiveInversion`, and `findMissingFactAnchors` are the code-level
+  nets under them for chat replies, perspective inversions, and dropped hard
+  facts. Adding a rule means adding it to a block, not to a caller.
 - **`engines.dsh` is the only compatibility declaration in this package.**
 - **The composer seat's hooks stay above the empty-draft early return.** A hook
   after a conditional return changes the hook count the moment the draft

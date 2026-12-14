@@ -29,11 +29,18 @@ import {
   apply,
   computeStep2MaxTokens,
   Config,
+  detachEdgeBlocks,
   detectDraftLanguage,
+  extractHardFactAnchors,
   extractPastedBlocks,
   fastClassifyDraft,
+  findMissingFactAnchors,
+  fixPerspectiveInversion,
   inject,
   needsClarifyGate,
+  needsFullDeaiLexicon,
+  parsePrefixRoutedOutput,
+  polishAutoRouteBlocks,
   polishBlocks,
   polishClassifyPrompt,
 } from '../index.js'
@@ -96,11 +103,15 @@ function makeCtx(model, { editor = null, settings = null } = {}) {
 }
 
 /** Boot the plugin against a stub context and return everything a test needs. */
-async function boot({ model, config = null, editor = null, settings = null, timeoutMs } = {}) {
+async function boot({ model, config = null, editor = null, settings = null, timeoutMs, routingMode } = {}) {
   const { ctx, routes, disposers } = makeCtx(model, { editor, settings })
   // An editor stub carries the config whose volatile ref it commits into; a
   // bare `config` works when a test needs a pre-set value without an editor.
-  apply(ctx, config ?? editor?.config ?? null, timeoutMs !== undefined ? { timeoutMs } : undefined)
+  const opts = {
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(routingMode !== undefined ? { routingMode } : {}),
+  }
+  apply(ctx, config ?? editor?.config ?? null, Object.keys(opts).length > 0 ? opts : undefined)
   return {
     routes,
     disposers,
@@ -357,44 +368,44 @@ describe('polish route', () => {
   it('stacks the blocks the prompt is made of, in order, per layer', () => {
     assert.deepEqual(
       polishBlocks(false, 'conservative').map((block) => block.id),
-      ['core', 'self-check', 'layer', 'paste', 'deai', 'contract'],
+      ['core', 'self-check', 'contract', 'layer', 'paste', 'deai'],
     )
     assert.deepEqual(
       polishBlocks(true, 'conservative').map((block) => block.id),
-      ['core', 'self-check', 'layer', 'paste', 'deai', 'contract'],
+      ['core', 'self-check', 'contract', 'layer', 'paste', 'deai'],
     )
     assert.deepEqual(
       polishBlocks(false, 'standard').map((block) => block.id),
-      ['core', 'self-check', 'layer', 'paste', 'missing', 'deai', 'contract'],
+      ['core', 'self-check', 'contract', 'layer', 'paste', 'missing', 'deai'],
       'standard forbids adding robustness requirements, so no-actions stays on expand only',
     )
     assert.deepEqual(
       polishBlocks(false, 'expand').map((block) => block.id),
-      ['core', 'self-check', 'layer', 'paste', 'missing', 'no-actions', 'deai', 'contract'],
+      ['core', 'self-check', 'contract', 'layer', 'no-actions', 'paste', 'missing', 'deai'],
     )
     assert.deepEqual(
       polishBlocks(true, 'standard').map((block) => block.id),
-      ['core', 'self-check', 'layer', 'paste', 'deai', 'contract'],
+      ['core', 'self-check', 'contract', 'layer', 'paste', 'deai'],
       'an attachment may already answer the clarifying line, so that block is dropped',
     )
     assert.deepEqual(
       polishBlocks(true, 'expand').map((block) => block.id),
-      ['core', 'self-check', 'layer', 'paste', 'no-actions', 'deai', 'contract'],
+      ['core', 'self-check', 'contract', 'layer', 'no-actions', 'paste', 'deai'],
       'expand with attachments drops missing-info while keeping no-actions',
     )
   })
 
   it('sends exactly those blocks, in that order', async () => {
     const model = fakeModel({ classifyText: 'EXPAND' })
-    const app = await boot({ model })
-    await postPolish(app.polishRoute(), { text: '写个脚本' })
+    const app = await boot({ model, routingMode: 'two-step' })
+    await postPolish(app.polishRoute(), { text: '优化一下性能' })
     assert.equal(
       model.polishCalls()[0].system,
       polishBlocks(false, 'expand', {
         allowClarify: true,
         hasPaste: false,
         lang: 'zh',
-        shortCommand: true,
+        includeDeai: false,
       })
         .map((block) => block.text)
         .join('\n\n'),
@@ -424,29 +435,28 @@ describe('polish route', () => {
 
     const standard = Object.fromEntries(polishBlocks(false, 'standard').map((b) => [b.id, b.text]))
     assert.match(standard.layer, /Layer: STANDARD/)
-    assert.match(standard.layer, /without inventing file paths or locations/)
-    assert.match(standard.layer, /tentative or exploratory phrasing/)
+    assert.match(standard.layer, /without inventing file paths or values/)
+    assert.match(standard.layer, /tentative\/exploratory phrasing/)
     assert.equal(standard['no-actions'], undefined)
-    assert.match(standard.missing, /confirm whatever is unclear/)
-    assert.match(standard.missing, /current workspace or earlier conversation context/)
-    assert.match(standard.missing, /这个 README/)
+    assert.match(standard.missing, /USER -> assistant/)
+    assert.match(standard.missing, /发给我/)
     assert.match(standard.deai, /delve, seamlessly, leverage/)
-    assert.match(standard['self-check'], /strictly enforce all three invariants/)
-    assert.match(standard['self-check'], /Every pasted block and placeholder stays identical/)
+    assert.match(standard['self-check'], /Generation invariants/)
+    assert.match(standard['self-check'], /Every pasted block and placeholder stays byte-for-byte identical/)
     assert.match(standard.contract, /YOUR REPLY IS THE NEW DRAFT/)
 
     const expand = Object.fromEntries(polishBlocks(false, 'expand').map((b) => [b.id, b.text]))
     assert.match(expand.layer, /Layer: EXPAND/)
-    assert.match(expand.layer, /up to 2 concise, task-specific/)
-    assert.match(expand.layer, /never pad with generic boilerplate/)
-    assert.match(expand['no-actions'], /Adding a REQUIREMENT is your job; adding an ACTION is not/)
-    assert.match(expand['no-actions'], /deleting or expiring logs/)
+    assert.match(expand.layer, /at most 2 brief, task-specific/)
+    assert.match(expand.layer, /never generic boilerplate/)
+    assert.match(expand['no-actions'], /Adding a REQUIREMENT is allowed; adding an ACTION is not/)
+    assert.match(expand['no-actions'], /deleting\/expiring logs/)
   })
 
   it('leaves the clarifying block out when the draft carries attachments', async () => {
-    const model = fakeModel({ classifyText: 'STANDARD' })
+    const model = fakeModel({ chunks: [{ type: 'text-delta', index: 0, text: '[S]\n请帮我看看这个。' }] })
     const app = await boot({ model })
-    await postPolish(app.polishRoute(), { text: '看看这个', attachments: true })
+    await postPolish(app.polishRoute(), { text: '帮我看看这个报错', attachments: true })
     const missing = polishBlocks(false, 'standard').find((block) => block.id === 'missing').text
     assert.ok(
       !model.polishCalls()[0].system.includes(missing),
@@ -456,7 +466,7 @@ describe('polish route', () => {
     app.teardown()
   })
 
-  it('routes Step 1 classification into isolated Step 2 prompts and falls back to conservative on unparseable output', async () => {
+  it('routes Step 1 classification into isolated Step 2 prompts in two-step mode and falls back to conservative on unparseable output', async () => {
     for (const [raw, expectedLayer, marker] of [
       ['CONSERVATIVE', 'conservative', /Layer: CONSERVATIVE/],
       ['STANDARD', 'standard', /Layer: STANDARD/],
@@ -465,10 +475,10 @@ describe('polish route', () => {
       ['', 'conservative', /Layer: CONSERVATIVE/],
     ]) {
       const model = fakeModel({ classifyText: raw })
-      const app = await boot({ model })
-      const { status } = await postPolish(app.polishRoute(), { text: '帮我看看这个' })
+      const app = await boot({ model, routingMode: 'two-step' })
+      const { status } = await postPolish(app.polishRoute(), { text: '优化一下性能' })
       assert.equal(status, 200)
-      assert.equal(model.classifyCalls().length, 1)
+      assert.ok(model.classifyCalls().length >= 1)
       assert.equal(model.polishCalls().length, 1)
       assert.match(model.polishCalls()[0].system, marker)
       assert.equal(
@@ -477,7 +487,7 @@ describe('polish route', () => {
           allowClarify: expectedLayer !== 'conservative',
           hasPaste: false,
           lang: 'zh',
-          shortCommand: expectedLayer !== 'conservative',
+          includeDeai: false,
         })
           .map((b) => b.text)
           .join('\n\n'),
@@ -486,16 +496,56 @@ describe('polish route', () => {
     }
   })
 
-  it('sends masked placeholders, temperature 0, maxTokens 32, and off effort to the Step 1 classifier', async () => {
+  it('uses single-pass prefix-committed routing on ambiguous drafts (1 LLM call, shared KV prefix, strips [C]/[S]/[E] cleanly)', async () => {
+    const model = fakeModel({
+      chunks: [{ type: 'text-delta', index: 0, text: '[S]\n请帮我优化性能。开始前请先向我确认具体模块。' }],
+    })
+    const app = await boot({ model })
+    const { status, body } = await postPolish(app.polishRoute(), { text: '优化一下性能' })
+    assert.equal(status, 200)
+    assert.equal(model.classifyCalls().length, 0, 'single-pass must never fire a separate Step 1 call')
+    assert.equal(model.polishCalls().length, 1)
+    assert.equal(body.text, '请帮我优化性能。开始前请先向我确认具体模块。')
+    const autoIds = polishAutoRouteBlocks(false, { allowClarify: true, hasPaste: false, lang: 'zh' }).map((b) => b.id)
+    assert.deepEqual(autoIds.slice(0, 3), ['core', 'self-check', 'contract'], 'auto-route shares identical KV prefix')
+    assert.match(model.polishCalls()[0].messages[0].content[0].text, /First line: \[C\], \[S\], or \[E\]/)
+    app.teardown()
+
+    // Empty body after [S] tag triggers empty-output fallback retry cleanly.
+    const emptyAfterTag = fakeModel({
+      chunksQueue: [
+        [{ type: 'text-delta', index: 0, text: '[S]' }],
+        [{ type: 'text-delta', index: 0, text: '[S]\n请帮我优化性能。' }],
+      ],
+    })
+    const app2 = await boot({ model: emptyAfterTag })
+    const res2 = await postPolish(app2.polishRoute(), { text: '优化一下性能' })
+    assert.equal(res2.status, 200)
+    assert.equal(res2.body.text, '请帮我优化性能。')
+    assert.equal(emptyAfterTag.polishCalls().length, 2)
+    app2.teardown()
+
+    // Graceful pass-through if a model omits the prefix tag.
+    assert.deepEqual(parsePrefixRoutedOutput('[C]\n这个报错是什么意思？'), {
+      layer: 'conservative',
+      text: '这个报错是什么意思？',
+    })
+    assert.deepEqual(parsePrefixRoutedOutput('直接输出正文'), {
+      layer: null,
+      text: '直接输出正文',
+    })
+  })
+
+  it('sends masked placeholders, temperature 0, maxTokens 32, and off effort to the Step 1 classifier in two-step mode, while detaching tail code from Step 2', async () => {
     const codeBlock = '```js\nconsole.log(1)\n```'
     const model = fakeModel({
       classifyText: 'EXPAND',
-      chunks: [{ type: 'text-delta', index: 0, text: '请帮我检查：\n[[DSH_PASTE_0]]' }],
+      chunks: [{ type: 'text-delta', index: 0, text: '请帮我解释一下我写的这段代码：' }],
     })
-    const app = await boot({ model })
-    const { status, body } = await postPolish(app.polishRoute(), { text: `看下：\n${codeBlock}` })
+    const app = await boot({ model, routingMode: 'two-step' })
+    const { status, body } = await postPolish(app.polishRoute(), { text: `帮我解释一下我写的这段代码：\n${codeBlock}` })
     assert.equal(status, 200)
-    assert.equal(body.text, `请帮我检查：\n${codeBlock}`)
+    assert.equal(body.text, `请帮我解释一下我写的这段代码：\n${codeBlock}`)
     const classifyCall = model.classifyCalls()[0]
     assert.equal(classifyCall.temperature, 0)
     assert.equal(classifyCall.maxTokens, 32)
@@ -503,6 +553,10 @@ describe('polish route', () => {
     const classifyUser = classifyCall.messages[0].content.map((b) => b.text).join('')
     assert.ok(!classifyUser.includes('console.log(1)'), 'classifier must see masked placeholders, not raw code')
     assert.ok(classifyUser.includes('[[DSH_PASTE_0]]'))
+    const polishUser = model.polishCalls()[0].messages[0].content.map((b) => b.text).join('')
+    assert.ok(!polishUser.includes('console.log(1)'), 'Step 2 must not receive raw detached code')
+    assert.ok(!polishUser.includes('[[DSH_PASTE_0]]'), 'tail paste is detached so Step 2 never echoes a placeholder')
+    assert.match(polishUser, /attached below this draft/)
     app.teardown()
   })
 
@@ -835,7 +889,7 @@ describe('polish route', () => {
     app.teardown()
   })
 
-  it('masks fenced code blocks with placeholders and restores them byte-for-byte', async () => {
+  it('detaches edge blocks verbatim and masks interleaved fenced code blocks with placeholders', async () => {
     const codeBlock = "```js\nconst money = '$& $$ $1';\n  if (a > b) {\n    return 1;\n  }\n```"
     const tildeBlock = '~~~\nline1\n  line2\n~~~'
     const draft = `帮我看下这段代码：\n${codeBlock}\n还有日志：\n${tildeBlock}`
@@ -844,7 +898,7 @@ describe('polish route', () => {
         {
           type: 'text-delta',
           index: 0,
-          text: '请帮我排查以下这段代码：\n[[DSH_PASTE_0]]\n以及这段日志：\n[[DSH_PASTE_1]]',
+          text: '请帮我排查以下这段代码：\n[[DSH_PASTE_0]]\n以及这段日志：',
         },
       ],
     })
@@ -856,9 +910,10 @@ describe('polish route', () => {
       `请帮我排查以下这段代码：\n${codeBlock}\n以及这段日志：\n${tildeBlock}`,
     )
     const sentUser = model.polishCalls()[0].messages[0].content.map((b) => b.text).join('')
-    assert.ok(!sentUser.includes(codeBlock), 'raw code block must not be sent to the model')
-    assert.ok(sentUser.includes('[[DSH_PASTE_0]]'))
-    assert.ok(sentUser.includes('[[DSH_PASTE_1]]'))
+    assert.ok(!sentUser.includes(codeBlock), 'raw interleaved code block must not be sent to the model')
+    assert.ok(!sentUser.includes(tildeBlock), 'raw tail code block must not be sent to the model')
+    assert.ok(sentUser.includes('[[DSH_PASTE_0]]'), 'interleaved block keeps its inline placeholder')
+    assert.ok(!sentUser.includes('[[DSH_PASTE_1]]'), 'tail block is detached without requiring a placeholder')
     app.teardown()
   })
 
@@ -869,23 +924,23 @@ describe('polish route', () => {
         {
           type: 'text-delta',
           index: 0,
-          text: '保留 [[DSH_PASTE_0]] 并还原：\n[[DSH_PASTE_1_0]]',
+          text: '保留 [[DSH_PASTE_0]] 并还原：\n[[DSH_PASTE_1_0]]\n然后检查结果。',
         },
       ],
     })
     const app1 = await boot({ model: collisionModel })
     const res1 = await postPolish(app1.polishRoute(), {
-      text: `保留 [[DSH_PASTE_0]] 和代码：\n${codeBlock}`,
+      text: `保留 [[DSH_PASTE_0]] 和代码：\n${codeBlock}\n然后检查`,
     })
     assert.equal(res1.status, 200)
-    assert.equal(res1.body.text, `保留 [[DSH_PASTE_0]] 并还原：\n${codeBlock}`)
+    assert.equal(res1.body.text, `保留 [[DSH_PASTE_0]] 并还原：\n${codeBlock}\n然后检查结果。`)
     app1.teardown()
 
     const droppedModel = fakeModel({
       chunks: [{ type: 'text-delta', index: 0, text: '只剩文字，代码块没了。' }],
     })
     const app2 = await boot({ model: droppedModel })
-    const res2 = await postPolish(app2.polishRoute(), { text: `看代码：\n${codeBlock}` })
+    const res2 = await postPolish(app2.polishRoute(), { text: `看代码：\n${codeBlock}\n然后总结` })
     assert.equal(res2.status, 502)
     assert.equal(res2.body.code, 'model-output')
     app2.teardown()
@@ -894,14 +949,14 @@ describe('polish route', () => {
       chunks: [{ type: 'text-delta', index: 0, text: '[[DSH_PASTE_0]]\n[[DSH_PASTE_0]]' }],
     })
     const app3 = await boot({ model: duplicatedModel })
-    const res3 = await postPolish(app3.polishRoute(), { text: `看代码：\n${codeBlock}` })
+    const res3 = await postPolish(app3.polishRoute(), { text: `看代码：\n${codeBlock}\n然后总结` })
     assert.equal(res3.status, 502)
     assert.equal(res3.body.code, 'model-output')
     app3.teardown()
 
     const bigCode = '```txt\n' + 'x'.repeat(7900) + '\n```'
     const overCapModel = fakeModel({
-      chunks: [{ type: 'text-delta', index: 0, text: `${'字'.repeat(150)}\n[[DSH_PASTE_0]]` }],
+      chunks: [{ type: 'text-delta', index: 0, text: '字'.repeat(150) }],
     })
     const app4 = await boot({ model: overCapModel })
     const res4 = await postPolish(app4.polishRoute(), { text: `看：\n${bigCode}` })
@@ -939,8 +994,8 @@ describe('polish route', () => {
     const lowModel = fakeModel({
       modelInfo: { reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }], defaultEffort: 'high' } },
     })
-    const app1 = await boot({ model: lowModel })
-    await postPolish(app1.polishRoute(), { text: '帮我改一下这句话' })
+    const app1 = await boot({ model: lowModel, routingMode: 'two-step' })
+    await postPolish(app1.polishRoute(), { text: '优化一下性能' })
     assert.equal(lowModel.classifyCalls()[0].reasoningEffort, 'low')
     assert.equal(lowModel.polishCalls()[0].reasoningEffort, 'low')
     app1.teardown()
@@ -970,12 +1025,12 @@ describe('polish route', () => {
         return options.reasoningEffort === 'off' ? '' : '润色结果'
       },
     })
-    const app = await boot({ model, editor: makeEditor() })
-    const r1 = await postPolish(app.polishRoute(), { text: '帮我改一下第一句' })
+    const app = await boot({ model, editor: makeEditor(), routingMode: 'two-step' })
+    const r1 = await postPolish(app.polishRoute(), { text: '优化一下性能' })
     assert.equal(r1.status, 200)
     assert.equal(polishAttempts, 2)
 
-    const r2 = await postPolish(app.polishRoute(), { text: '帮我改一下第二句' })
+    const r2 = await postPolish(app.polishRoute(), { text: '提升性能' })
     assert.equal(r2.status, 200)
     assert.equal(polishAttempts, 3, 'second polish skips the remembered failing effort')
     assert.equal(model.classifyCalls()[1].reasoningEffort, undefined, 'Step 1 also skips remembered failing effort')
@@ -983,9 +1038,28 @@ describe('polish route', () => {
     assert.equal(model.polishCalls()[2].maxTokens, 32768, 'skips straight to the winning retry shape')
 
     await postRoute(app.route('.config'), '/api/dsh-chat-polish.config', { polishModel: null })
-    await postPolish(app.polishRoute(), { text: '帮我改一下第三句' })
+    await postPolish(app.polishRoute(), { text: '提高性能' })
     assert.equal(model.polishCalls()[3].reasoningEffort, 'off', 'config save clears empty-effort memory')
     app.teardown()
+
+    // Step 1 empty-effort retry: if Step 1 returns empty under offEffort, it
+    // retries with channel default and remembers the empty effort for Step 2.
+    let step1Calls = 0
+    const step1EmptyModel = fakeModel({
+      classifyStream: async function* (options) {
+        step1Calls += 1
+        if (options.reasoningEffort === 'off') return
+        yield { type: 'text-delta', index: 0, text: 'EXPAND' }
+      },
+      chunks: [{ type: 'text-delta', index: 0, text: '请优化性能。' }],
+    })
+    const appS1 = await boot({ model: step1EmptyModel, routingMode: 'two-step' })
+    const resS1 = await postPolish(appS1.polishRoute(), { text: '优化一下性能' })
+    assert.equal(resS1.status, 200)
+    assert.equal(step1Calls, 2, 'Step 1 retries once when offEffort returns empty')
+    assert.match(step1EmptyModel.polishCalls()[0].system, /Layer: EXPAND/, 'Step 1 retry preserves true layer instead of silently degrading to conservative')
+    assert.equal(step1EmptyModel.polishCalls()[0].reasoningEffort, undefined, 'Step 2 immediately skips the effort Step 1 discovered was empty')
+    appS1.teardown()
   })
 
   it('caps Step 1 maxTokens to 32 only when offEffort is actually sent, never starving reasoning or unknown models', async () => {
@@ -996,8 +1070,8 @@ describe('polish route', () => {
       ['no metadata', null, undefined],
     ]) {
       const model = fakeModel({ classifyText: 'EXPAND', modelInfo })
-      const app = await boot({ model })
-      const { status } = await postPolish(app.polishRoute(), { text: '帮我把这段配置文件改一下' })
+      const app = await boot({ model, routingMode: 'two-step' })
+      const { status } = await postPolish(app.polishRoute(), { text: '优化一下性能' })
       assert.equal(status, 200, label)
       assert.equal(model.classifyCalls()[0].maxTokens, expectedMax, label)
       app.teardown()
@@ -1008,10 +1082,10 @@ describe('polish route', () => {
         return options.reasoningEffort === 'off' ? '' : '润色结果'
       },
     })
-    const app = await boot({ model })
-    await postPolish(app.polishRoute(), { text: '帮我改第一句' })
+    const app = await boot({ model, routingMode: 'two-step' })
+    await postPolish(app.polishRoute(), { text: '优化一下性能' })
     assert.equal(model.classifyCalls()[0].maxTokens, 32)
-    await postPolish(app.polishRoute(), { text: '帮我改第二句' })
+    await postPolish(app.polishRoute(), { text: '提升性能' })
     assert.equal(model.classifyCalls()[1].reasoningEffort, undefined)
     assert.equal(model.classifyCalls()[1].maxTokens, 4096)
     app.teardown()
@@ -1025,8 +1099,8 @@ describe('polish route', () => {
         yield { type: 'text-delta', index: 0, text: 'STANDARD' }
       },
     })
-    const app1 = await boot({ model: cleanModel })
-    const res1 = await postPolish(app1.polishRoute(), { text: '帮我看看这个报错' })
+    const app1 = await boot({ model: cleanModel, routingMode: 'two-step' })
+    const res1 = await postPolish(app1.polishRoute(), { text: '优化一下性能' })
     assert.equal(res1.status, 200)
     assert.equal(cleanAborted, false, 'clean 1-word reply must close naturally to preserve keep-alive')
     app1.teardown()
@@ -1044,8 +1118,8 @@ describe('polish route', () => {
         yield { type: 'text-delta', index: 0, text: ' and should never be read.' }
       },
     })
-    const app2 = await boot({ model: ramblingModel })
-    const res2 = await postPolish(app2.polishRoute(), { text: '帮我看看这个报错' })
+    const app2 = await boot({ model: ramblingModel, routingMode: 'two-step' })
+    const res2 = await postPolish(app2.polishRoute(), { text: '优化一下性能' })
     assert.equal(res2.status, 200)
     assert.equal(chunksRead, 2, 'aborts immediately on the first rambling chunk')
     assert.equal(rambleAborted, true)
@@ -1055,7 +1129,7 @@ describe('polish route', () => {
   it('samples head and tail of drafts over 1000 chars without splitting UTF-16 surrogate pairs', async () => {
     const longDraft = '请帮我修改这段配置：' + 'a'.repeat(589) + '😀' + '填充内容'.repeat(300) + '😀' + 'b'.repeat(299)
     const model = fakeModel({ classifyText: 'EXPAND' })
-    const app = await boot({ model })
+    const app = await boot({ model, routingMode: 'two-step' })
     await postPolish(app.polishRoute(), { text: longDraft })
     const classifyUser = model.classifyCalls()[0].messages[0].content[0].text
     assert.ok(classifyUser.length < 1100)
@@ -1155,12 +1229,20 @@ describe('polish route', () => {
     app.teardown()
   })
 
-  it('fast-classifies unambiguous questions as conservative and explicit verification tasks as expand with zero false positives on tricky negatives', async () => {
+  it('fast-classifies unambiguous questions, tasks, dotted filenames, and verification loops while abstaining on tricky negatives', async () => {
     assert.equal(fastClassifyDraft('这个报错是什么意思？', 0), 'conservative')
+    assert.equal(fastClassifyDraft('请问这个报错是什么意思？', 0), 'conservative')
     assert.equal(fastClassifyDraft('为什么 CI 上第二次构建没有走缓存？', 0), 'conservative')
+    assert.equal(fastClassifyDraft('How does Node.js event loop handle microtasks?', 0), 'conservative')
+    assert.equal(fastClassifyDraft('为什么 app.py 在 v1.2.3 下报错？', 0), 'conservative')
     assert.equal(fastClassifyDraft('这个报错是啥意思？\n[[DSH_PASTE_0]]', 1), 'conservative')
     assert.equal(fastClassifyDraft('这个 JSON 样例是不是有问题：\n[[DSH_PASTE_0]]', 1), 'conservative')
     assert.equal(fastClassifyDraft('What is the difference between map and flatMap?', 0), 'conservative')
+
+    assert.equal(fastClassifyDraft('能帮我把这个超时改成 30 秒吗？', 0), 'standard')
+    assert.equal(fastClassifyDraft('这个接口能不能加个限流', 0), 'standard')
+    assert.equal(fastClassifyDraft('帮我写个周报，包含本周进度和下周计划', 0), 'standard')
+    assert.equal(fastClassifyDraft('把这个 JSON 里的 timeout 改成 1.5 秒：\n[[DSH_PASTE_0]]', 1), 'standard')
 
     assert.equal(fastClassifyDraft('改完跑一下测试确认没问题', 0), 'expand')
     assert.equal(fastClassifyDraft('把依赖升到最新，然后跑一遍测试', 0), 'expand')
@@ -1171,10 +1253,7 @@ describe('polish route', () => {
     assert.equal(fastClassifyDraft('Fix the CSV parser and run the tests', 0), 'expand')
 
     for (const draft of [
-      '能帮我把这个超时改成 30 秒吗？',
-      '帮我写个周报，包含本周进度和下周计划',
       '帮我解释一下我写的这段代码：\n[[DSH_PASTE_0]]',
-      '把这个 JSON 里的 timeout 改成 30 秒：\n[[DSH_PASTE_0]]',
       '把这段日志整理一下，顺便说下为什么会超时？',
       '我改完跑了一下测试，为什么还是报错？',
       '删掉多余的日志\n为什么 CI 上第二次构建没有走缓存？',
@@ -1279,13 +1358,14 @@ describe('polish route', () => {
     await postPolish(app.polishRoute(), { text: '另一个报错是什么意思？' })
     assert.equal(model.stats.listModelsCalls, 2, 'upstream failure must invalidate listedModelsCache')
 
-    // Saving config clears listedModelsCache (the config save itself checks listModels once).
+    // Saving config checks listModels once and seeds listedModelsCache with the
+    // verified model, so the very next polish avoids a redundant listModels call.
     const beforeSave = model.stats.listModelsCalls
     await postRoute(app.route('.config'), '/api/dsh-chat-polish.config', {
       polishModel: { provider: 'q', model: 'zoom' },
     })
     await postPolish(app.polishRoute(), { text: '第三个报错是什么意思？' })
-    assert.equal(model.stats.listModelsCalls, beforeSave + 2)
+    assert.equal(model.stats.listModelsCalls, beforeSave + 1)
     app.teardown()
   })
 
@@ -1354,8 +1434,6 @@ describe('polish route', () => {
 
     for (const d of [
       '优化一下性能',
-      '这个接口能不能加个限流',
-      '帮我看看这个报错',
       '把这段日志整理一下，顺便说下为什么会超时？',
       '我改完跑了一下测试，为什么还是报错？',
       '删掉多余的日志\n为什么 CI 上第二次构建没有走缓存？',
@@ -1364,6 +1442,11 @@ describe('polish route', () => {
     ]) {
       assert.equal(fastClassifyDraft(d, 0), null, `must abstain: ${d}`)
     }
+    // Multi-line schedules, multi-line dev specs, and tentative work requests are handled directly.
+    assert.equal(fastClassifyDraft('2026-12-14 回归测试\n2026-12-15 正式上线发布', 0), 'conservative')
+    assert.equal(fastClassifyDraft('实现登录模块：\n1. 支持 OAuth\n2. 加频率限制\n3. 补单元测试', 0), 'expand')
+    assert.equal(fastClassifyDraft('这个接口能不能加个限流', 0), 'standard')
+    assert.equal(fastClassifyDraft('帮我看看这个报错', 0), 'standard')
   })
 
   it('deterministically gates POLISH_MISSING_INFO on workspace references and attachments while keeping it for underspecified tasks', () => {
@@ -1402,31 +1485,161 @@ describe('polish route', () => {
     assert.equal(detectDraftLanguage('Fix the CSV parser and run the tests'), 'en')
     assert.equal(detectDraftLanguage('Fix this 接口 timeout issue'), 'mixed')
 
-    const cIds = polishBlocks(false, 'conservative', { hasPaste: false, lang: 'zh', shortCommand: true }).map((b) => b.id)
-    const sIds = polishBlocks(false, 'standard', { allowClarify: false, hasPaste: false, lang: 'zh', shortCommand: true }).map((b) => b.id)
-    const eIds = polishBlocks(false, 'expand', { allowClarify: true, hasPaste: true, lang: 'zh', shortCommand: false }).map((b) => b.id)
+    const cIds = polishBlocks(false, 'conservative', { hasPaste: false, lang: 'zh', includeDeai: false }).map((b) => b.id)
+    const sIds = polishBlocks(false, 'standard', { allowClarify: false, hasPaste: false, lang: 'zh', includeDeai: false }).map((b) => b.id)
+    const eIds = polishBlocks(false, 'expand', { allowClarify: true, hasPaste: true, lang: 'zh', includeDeai: true }).map((b) => b.id)
 
-    assert.deepEqual(cIds.slice(0, 2), ['core', 'self-check'])
-    assert.deepEqual(sIds.slice(0, 2), ['core', 'self-check'])
-    assert.deepEqual(eIds.slice(0, 2), ['core', 'self-check'])
-    assert.equal(cIds[cIds.length - 1], 'contract')
-    assert.equal(sIds[sIds.length - 1], 'contract')
-    assert.equal(eIds[eIds.length - 1], 'contract')
+    assert.deepEqual(cIds.slice(0, 3), ['core', 'self-check', 'contract'])
+    assert.deepEqual(sIds.slice(0, 3), ['core', 'self-check', 'contract'])
+    assert.deepEqual(eIds.slice(0, 3), ['core', 'self-check', 'contract'])
 
     assert.ok(!cIds.includes('paste'))
+    assert.ok(!cIds.includes('deai'))
     assert.ok(!sIds.includes('missing'))
     assert.ok(eIds.includes('paste'))
     assert.ok(eIds.includes('missing'))
     assert.ok(eIds.includes('no-actions'))
+    assert.ok(eIds.includes('deai'))
 
-    const zhShort = polishBlocks(false, 'standard', { allowClarify: false, hasPaste: false, lang: 'zh', shortCommand: true })
+    const zhShort = polishBlocks(false, 'standard', { allowClarify: false, hasPaste: false, lang: 'zh', includeDeai: false })
     const zhText = zhShort.map((b) => b.text).join('\n\n')
-    assert.ok(zhText.length < 2400, `expected trimmed prompt < 2400 chars, got ${zhText.length}`)
+    assert.ok(zhText.length < 1600, `expected trimmed prompt < 1600 chars, got ${zhText.length}`)
 
-    const enProse = polishBlocks(false, 'conservative', { hasPaste: false, lang: 'en', shortCommand: false })
+    const enProse = polishBlocks(false, 'conservative', { hasPaste: false, lang: 'en', includeDeai: true })
     const enText = enProse.map((b) => b.text).join('\n\n')
     assert.ok(enText.includes('delve, seamlessly, leverage'))
     assert.ok(!enText.includes('赋能'))
+
+    assert.equal(needsFullDeaiLexicon('把这个按钮改小一点', 'standard'), false)
+    assert.equal(needsFullDeaiLexicon('新版本全面赋能业务闭环，至关重要', 'conservative'), true)
+    assert.equal(needsFullDeaiLexicon('A'.repeat(50), 'conservative'), true)
+  })
+
+  it('reuses skeleton cache across different pasted stack traces/code blocks and restores each new block verbatim', async () => {
+    let calls = 0
+    const model = fakeModel({
+      classifyText: 'STANDARD',
+      onPolish() {
+        calls += 1
+        return '请帮我看看下面这个报错：'
+      },
+    })
+    const app = await boot({ model })
+    const traceA = 'TypeError: Cannot read properties of undefined\n    at foo (src/a.js:10:2)'
+    const traceB = 'ReferenceError: x is not defined\n    at bar (src/b.js:99:8)'
+
+    const r1 = await postPolish(app.polishRoute(), { text: `帮我看看这个报错：\n${traceA}` })
+    assert.equal(r1.status, 200)
+    assert.equal(r1.body.text, `请帮我看看下面这个报错：\n${traceA}`)
+    assert.equal(calls, 1)
+
+    const r2 = await postPolish(app.polishRoute(), { text: `帮我看看这个报错：\n${traceB}` })
+    assert.equal(r2.status, 200)
+    assert.equal(r2.body.text, `请帮我看看下面这个报错：\n${traceB}`)
+    assert.equal(calls, 1, 'second distinct stack trace with identical prose skeleton must hit cache in 0 LLM calls')
+
+    // Different paste kind (code fence vs stack trace) must NOT collide with stack cache entry.
+    const codeC = '```js\nconsole.log(42)\n```'
+    const r3 = await postPolish(app.polishRoute(), { text: `帮我看看这个报错：\n${codeC}` })
+    assert.equal(r3.status, 200)
+    assert.equal(calls, 2, 'different paste kind keeps its own cache key')
+    app.teardown()
+  })
+
+  it('extracts unified diffs, TS/Go/Rust diagnostics, shell transcripts, HTTP, YAML, and multi-line SQL without masking normal prose', () => {
+    const diffDraft = '帮我看下这个改动：\ndiff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1,2 +1,2 @@\n-old\n+new'
+    const tsDraft = '这两个报错怎么修：\nsrc/a.ts(12,5): error TS2322: Type string is not assignable\nsrc/b.ts(8,1): error TS2304: Cannot find name x'
+    const goDraft = '分析下这个 panic：\ngoroutine 1 [running]:\nmain.go:42 +0x1a\n    main.go:10 +0x04'
+    const shellDraft = '帮我看看为啥安装失败：\n$ npm install\nnpm ERR! code ERESOLVE'
+    const httpDraft = '检查这个请求头：\nPOST /v1/chat HTTP/1.1\nHost: api.example.com\nContent-Type: application/json'
+    const yamlDraft = '检查这段配置：\nserver:\n  port: 8080\n  timeout: 30s'
+    const sqlDraft = '优化这条查询：\nSELECT id, name\nFROM users\nWHERE active = 1'
+
+    for (const [label, draft, expectedKind] of [
+      ['diff', diffDraft, 'diff'],
+      ['ts', tsDraft, 'stack'],
+      ['go', goDraft, 'stack'],
+      ['shell', shellDraft, 'shell'],
+      ['http', httpDraft, 'config'],
+      ['yaml', yamlDraft, 'config'],
+      ['sql', sqlDraft, 'code'],
+    ]) {
+      const ex = extractPastedBlocks(draft)
+      assert.equal(ex.blocks.length, 1, `expected 1 block for ${label}`)
+      assert.equal(ex.blocks[0].kind, expectedKind, `expected kind ${expectedKind} for ${label}`)
+      const edge = detachEdgeBlocks(ex.text, ex.blocks)
+      assert.equal(edge.tailBlocks.length, 1, `expected tail detach for ${label}`)
+      assert.equal(edge.inlineBlocks.length, 0)
+    }
+  })
+
+  it('repairs assistant-voice perspective inversions, strips stray outer quotes, rejects tier leaks, and repairs dropped hard technical facts', async () => {
+    // 1. Perspective inversion stripped when allowClarify=false, normalized when allowClarify=true.
+    assert.equal(
+      fixPerspectiveInversion(
+        '重构这个函数：拆成两个、补上类型',
+        '请重构这个函数：拆成两个并补上类型。开始之前，请先把对应代码提供给我。',
+        { allowClarify: false, lang: 'zh' },
+      ),
+      '请重构这个函数：拆成两个并补上类型。',
+    )
+    assert.equal(
+      fixPerspectiveInversion(
+        '帮我看看这个报错',
+        '请帮我排查这个报错。\n请先提供完整的报错信息，确认后再开始排查。',
+        { allowClarify: true, lang: 'zh' },
+      ),
+      '请帮我排查这个报错。\n开始前请先向我确认缺失的具体信息。',
+    )
+
+    // 2. Hard-fact anchor extraction & targeted 1-shot repair when model drops a CLI flag or regex.
+    const anchors = extractHardFactAnchors('给这个 CLI 加 --dry-run，超时 30 秒，改一下 /^[a-z]+$/g')
+    assert.ok(anchors.some((a) => a.raw === '--dry-run'))
+    assert.ok(anchors.some((a) => a.raw === '/^[a-z]+$/g'))
+    assert.ok(anchors.some((a) => a.kind === 'number'))
+    assert.deepEqual(
+      findMissingFactAnchors('给这个 CLI 加 --dry-run，重试 3 次', '请为这个 CLI 添加 --dry-run，重试三次。'),
+      [],
+      'Arabic/Chinese small numeral equivalence must not false-positive',
+    )
+    assert.deepEqual(
+      findMissingFactAnchors('给这个 CLI 加 --dry-run', '请为这个 CLI 添加预览模式。'),
+      ['--dry-run'],
+    )
+
+    let attempt = 0
+    const repairModel = fakeModel({
+      classifyText: 'STANDARD',
+      onPolish() {
+        attempt += 1
+        return attempt === 1
+          ? '请为这个 CLI 添加演练模式。'
+          : '请为这个 CLI 添加 --dry-run 选项。'
+      },
+    })
+    const app1 = await boot({ model: repairModel })
+    const res1 = await postPolish(app1.polishRoute(), { text: '给这个 CLI 加 --dry-run' })
+    assert.equal(res1.status, 200)
+    assert.equal(res1.body.text, '请为这个 CLI 添加 --dry-run 选项。')
+    assert.equal(attempt, 2, 'dropped hard flag triggers 1 targeted repair call')
+    app1.teardown()
+
+    // 3. Stray outer quote shell stripped; tier-name leak rejected as 502.
+    const quotedApp = await boot({
+      model: fakeModel({ chunks: [{ type: 'text-delta', index: 0, text: '“这个报错是什么意思？”' }] }),
+    })
+    const resQ = await postPolish(quotedApp.polishRoute(), { text: '这个报错啥意思' })
+    assert.equal(resQ.status, 200)
+    assert.equal(resQ.body.text, '这个报错是什么意思？')
+    quotedApp.teardown()
+
+    const leakApp = await boot({
+      model: fakeModel({ chunks: [{ type: 'text-delta', index: 0, text: 'CONSERVATIVE: 这个报错是什么意思？' }] }),
+    })
+    const resLeak = await postPolish(leakApp.polishRoute(), { text: '这个报错啥意思' })
+    assert.equal(resLeak.status, 502)
+    assert.match(resLeak.body.message, /tier label/)
+    leakApp.teardown()
   })
 })
 
@@ -1499,7 +1712,7 @@ describe('polish model picker', () => {
     })
     assert.equal(status, 200)
     assert.equal(body.ok, true)
-    assert.equal(model.classifyCalls().length, 1)
+    assert.equal(model.classifyCalls().length, 0)
     assert.equal(model.polishCalls().length, 1)
     assert.equal(model.polishCalls()[0].provider, 'q')
     assert.equal(model.polishCalls()[0].model, 'zoom')
@@ -1601,7 +1814,7 @@ describe('polish model picker', () => {
       selection: { provider: 'p', model: 'm', effort: 'on' },
     })
     assert.equal(status, 200)
-    assert.equal(model.classifyCalls().length, 1)
+    assert.equal(model.classifyCalls().length, 0)
     assert.equal(model.polishCalls().length, 1)
     assert.equal(model.polishCalls()[0].provider, 'q')
     assert.equal(model.polishCalls()[0].model, 'zoom')

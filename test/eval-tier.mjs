@@ -24,8 +24,35 @@ const MODEL = 'auto/deepseek-v4.1-flash'
 const REPEATS = 3
 const CONCURRENCY = 4
 const DIR = fileURLToPath(new URL('../.scratch/tier-eval/', import.meta.url))
-const CORPUS = JSON.parse(readFileSync(DIR + 'drafts.json', 'utf8'))
 const jobStore = new AsyncLocalStorage()
+
+function parseCorpusFlag(argv) {
+  const flag = argv.find((arg) => arg.startsWith('--corpus='))
+  if (!flag) return 'default'
+  const name = flag.slice('--corpus='.length)
+  if (name !== 'default' && name !== 'blind') {
+    throw new Error(`invalid --corpus: ${name} (expected default|blind)`)
+  }
+  return name
+}
+
+function parseRoutingFlag(argv) {
+  const flag = argv.find((arg) => arg.startsWith('--routing='))
+  if (!flag) return 'single-pass'
+  const mode = flag.slice('--routing='.length)
+  if (mode !== 'single-pass' && mode !== 'two-step') {
+    throw new Error(`invalid --routing: ${mode} (expected single-pass|two-step)`)
+  }
+  return mode
+}
+
+function loadCorpus(argv) {
+  const name = parseCorpusFlag(argv)
+  const filename = name === 'blind' ? 'blind-drafts.json' : 'drafts.json'
+  return { name, data: JSON.parse(readFileSync(DIR + filename, 'utf8')) }
+}
+
+const { name: CORPUS_NAME, data: CORPUS } = loadCorpus(process.argv.slice(3))
 
 function parseEffortMode(argv) {
   const flag = argv.find((arg) => arg.startsWith('--effort-mode='))
@@ -180,7 +207,7 @@ function realModel(effortMode = 'default') {
 }
 
 /** 真 index.js、真路由处理器；只有 llm 是真网关。 */
-async function boot(effortMode = 'default') {
+async function boot(effortMode = 'default', routingMode = 'single-pass') {
   const routes = []
   const model = realModel(effortMode)
   const ctx = {
@@ -191,7 +218,7 @@ async function boot(effortMode = 'default') {
     connection: { fetch: { register(definition) { routes.push(definition); return () => {} } } },
     inject: (_names, callback) => callback({ llm: model.llm, agentDefaultModel: model.agentDefaultModel }),
   }
-  apply(ctx, null)
+  apply(ctx, null, { routingMode })
   return routes.find((r) => r.path.endsWith('.polish'))
 }
 
@@ -209,9 +236,11 @@ const readLines = (name) =>
   readFileSync(DIR + name, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
 
 async function run() {
-  const effortMode = parseEffortMode(process.argv.slice(3))
+  const args = process.argv.slice(3)
+  const effortMode = parseEffortMode(args)
+  const routingMode = parseRoutingFlag(args)
   writeFileSync(DIR + 'results.jsonl', '')
-  const polish = await boot(effortMode)
+  const polish = await boot(effortMode, routingMode)
   const jobs = []
   for (const d of CORPUS.drafts) for (let rep = 1; rep <= REPEATS; rep++) jobs.push({ d, rep })
   let done = 0
@@ -413,17 +442,25 @@ function offline() {
   const clarifyMismatches = []
 
   let promptLenSum = 0
+  let kvPrefixPctSum = 0
+  let promptSamples = 0
+  let edgeDetachedBlocks = 0
+  let totalBlocks = 0
+  const t0 = performance.now()
 
   for (const d of drafts) {
     const normalized = d.text.replace(/\r\n?/g, '\n')
     let masked = normalized
     let blockCount = 0
+    let coreText = normalized
+    let inlineBlockCount = 0
 
     if (hasExtract) {
       maskTotal += 1
       const extracted = host.extractPastedBlocks(d.text)
       masked = extracted.text
       blockCount = extracted.blocks.length
+      totalBlocks += blockCount
       let restored = extracted.text
       for (const b of extracted.blocks) {
         restored = restored.replace(b.token, () => b.content)
@@ -434,6 +471,11 @@ function offline() {
         pasteOnlyTotal += 1
         const stripped = masked.replace(/\[\[DSH_PASTE(?:_\d+)?_\d+\]\]/g, '').trim()
         if (stripped === '') pasteOnlyOk += 1
+      } else if (typeof host.detachEdgeBlocks === 'function') {
+        const edge = host.detachEdgeBlocks(masked, extracted.blocks)
+        coreText = edge.coreText
+        inlineBlockCount = edge.inlineBlocks.length
+        edgeDetachedBlocks += edge.headBlocks.length + edge.tailBlocks.length
       }
     }
 
@@ -469,24 +511,35 @@ function offline() {
       }
     }
 
-    const lang = hasDetectLang ? host.detectDraftLanguage(masked) : 'mixed'
-    const hasPaste = blockCount > 0 || /[`/\\]|https?:\/\//.test(masked)
-    const shortCommand = d.expect !== 'conservative' && masked.length <= 120 && !masked.includes('\n')
-    const blocks = polishBlocks(false, d.expect, { allowClarify, hasPaste, lang, shortCommand })
-    promptLenSum += blocks.map((b) => b.text).join('\n\n').length
+    if (!d.pasteOnly) {
+      const lang = hasDetectLang ? host.detectDraftLanguage(coreText) : 'mixed'
+      const hasPaste = inlineBlockCount > 0 || /[`/\\]|https?:\/\//.test(coreText)
+      const includeDeai =
+        typeof host.needsFullDeaiLexicon === 'function'
+          ? host.needsFullDeaiLexicon(coreText, d.expect)
+          : false
+      const blocks = polishBlocks(false, d.expect, { allowClarify, hasPaste, lang, includeDeai })
+      const fullLen = blocks.map((b) => b.text).join('\n\n').length
+      const prefixLen = blocks.slice(0, 3).map((b) => b.text).join('\n\n').length
+      promptLenSum += fullLen
+      kvPrefixPctSum += (prefixLen / Math.max(1, fullLen)) * 100
+      promptSamples += 1
+    }
   }
 
+  const elapsedMs = performance.now() - t0
   const coverage = routeEligible ? routeHits / routeEligible : 0
   const precision = routeHits ? routeCorrect / routeHits : 1
-  const avgPromptChars = Math.round(promptLenSum / Math.max(1, drafts.length))
+  const avgPromptChars = Math.round(promptLenSum / Math.max(1, promptSamples))
+  const avgKvPrefixPct = Math.round(kvPrefixPctSum / Math.max(1, promptSamples))
 
-  console.log(`offline benchmark (${drafts.length} drafts):`)
+  console.log(`offline benchmark [${CORPUS_NAME}] (${drafts.length} drafts, ${elapsedMs.toFixed(2)}ms total / ${(elapsedMs / Math.max(1, drafts.length)).toFixed(3)}ms per draft):`)
   console.log(
     `  fastClassifyDraft: coverage=${(coverage * 100).toFixed(1)}% (${routeHits}/${routeEligible}), precision=${(precision * 100).toFixed(1)}% (${routeCorrect}/${routeHits}), abstainViolations=${abstainViolations}/${abstainTotal}`,
   )
   if (hasExtract) {
     console.log(
-      `  extractPastedBlocks: roundtrip=${maskExact}/${maskTotal}, noMaskViolations=${noMaskViolations}, pasteOnly=${pasteOnlyOk}/${pasteOnlyTotal}`,
+      `  extractPastedBlocks: roundtrip=${maskExact}/${maskTotal}, noMaskViolations=${noMaskViolations}, pasteOnly=${pasteOnlyOk}/${pasteOnlyTotal}, edgeDetached=${edgeDetachedBlocks}/${totalBlocks}`,
     )
   } else {
     console.log('  extractPastedBlocks: not exported yet')
@@ -498,7 +551,7 @@ function offline() {
   } else {
     console.log('  needsClarifyGate: not exported yet')
   }
-  console.log(`  avg Step 2 prompt chars: ${avgPromptChars}`)
+  console.log(`  avg Step 2 prompt chars: ${avgPromptChars} (shared KV prefix: ${avgKvPrefixPct}%)`)
 
   if (routeErrors.length > 0) {
     console.log('  route errors:\n    ' + routeErrors.join('\n    '))

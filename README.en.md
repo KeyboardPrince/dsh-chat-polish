@@ -10,7 +10,7 @@
 
 A DeepSeek Harness plugin: **a sparkle polish button in the chat composer**. One click rewrites the draft you typed into a clear, complete message and puts it back in place.
 
-No menu and no settings by default — one click first classifies the draft with a fast decision tree and then polishes it with that single layer's dedicated prompt. There is exactly one optional setting, on the plugin's detail page: **Polish model**. Leave it alone and nothing changes.
+No menu and no settings by default — one click routes clear drafts in under a millisecond locally and rewrites them with that single layer's dedicated prompt, while ambiguous drafts self-route in a single prefix-committed model call. There is exactly one optional setting, on the plugin's detail page: **Polish model**. Leave it alone and nothing changes.
 
 ## Install
 
@@ -53,15 +53,19 @@ Type any text in the chat composer: a sparkle polish icon appears next to the mo
 
 ## What it does
 
-- **Two-step layer routing with isolated prompts.** One click runs two short calls under a shared timeout: first a sequential decision-tree classification (`temperature: 0`, tiny output), then a single-layer rewrite so rules from other layers never bleed in. The test is what the result must satisfy, not how short the draft is:
+- **Instant local routing + single-pass fallback.** Most clear drafts are classified locally in under a millisecond with structural rules and sent directly to a single-layer rewrite; genuinely ambiguous or mixed-intent drafts use a single-pass prefix-committed call (emitting `[C]`, `[S]`, or `[E]` on line 1, stripped before returning) so every click needs at most one main model call instead of two serial round trips. The test is what the result must satisfy, not how short the draft is:
   - **Conservative**: prose written for a human, a question, or a read-only inquiry — restructures and fixes typos/grammar only, preserving the original audience, person, and tone, with no added requirements, facts, or assistant-command framing.
-  - **Standard**: an ordinary task (including polite work requests, single small edits, copywriting, or visual tweaks) — clarifies the task while preserving tentative phrasing ("can we") and may state the expected output form (e.g. code, diff, list) without inventing paths or adding robustness requirements (no edge cases, error handling, troubleshooting steps, or tests).
+  - **Standard**: an ordinary task (including polite work requests, single small edits, feasibility checks, read-only debugging, copywriting, or visual tweaks) — clarifies the task while preserving tentative phrasing ("can we") and may state the expected output form (e.g. code, diff, list) without inventing paths or adding robustness requirements (no edge cases, error handling, troubleshooting steps, or tests).
   - **Expanded**: a development task carrying two or more functional/logic requirements, or one whose result must be run or verified — adds up to 2 concise, task-specific quality or acceptance criteria only where the draft leaves real engineering gaps (never padding with generic boilerplate), and never adds unrequested actions on data or a running system (expiring logs, clearing rows, overwriting files, changing live settings).
-- **Physical code-block protection.** Closed `` ``` `` / `~~~` fenced code blocks are masked with collision-free placeholders before leaving for the model and restored byte-for-byte afterward, saving latency and preventing reformatting or truncation; other paths, logs, stack traces, URLs, and IDs are also preserved verbatim.
-- **Boundary isolation & wrapper cleanup.** Drafts are wrapped in `<draft>` tags so the model treats the input strictly as text to rewrite rather than a chat prompt to answer. Standalone Chinese/English preambles and trailing closing offers (e.g. "Let me know if you want me to adjust anything!") are stripped cleanly when absent from the original draft.
-- **Thinking turned off when supported.** Whether following the conversation model or using a dedicated polish model, polish never inherits a high thinking effort from the conversation — it requests the model's no-thinking switch (`off` / `none` / `disabled`) whenever advertised, falling back to `minimal` / `low` if offered, and to the model's default otherwise.
-- **De-AI writing cleanup (Chinese & English).** Includes both Chinese (distilled from the MIT-licensed Humanizer-zh skill) and English AI-cliché signals (`delve`, `seamlessly`, `leverage`, etc.) while keeping real engineering terms intact.
-- **Clarifies missing intent without guessing.** For standalone tasks missing core intent, scope, or rules that cannot be inferred from the workspace, appends one short line asking the assistant to confirm before starting; skipped when the draft carries attachments or points to the current workspace or earlier conversation context ("this file", "that function", "这个 README", "刚才那个").
+- **Expanded paste protection, edge detachment & skeleton caching.** Automatically detects and preserves closed fenced code blocks (`` ``` `` / `~~~`) as well as unfenced unified diffs, multi-language stack traces and compiler diagnostics (JS/Python/TS/Go/Rust/Java), logs, shell transcripts, HTTP messages, ASCII YAML, multi-line SQL, and standalone JSON:
+  - Paste-only drafts (containing no user prose) return immediately with zero model calls;
+  - Leading/trailing pasted blocks are detached before calling the model and reattached byte-for-byte afterward so the model never has to retype or risk altering them, while interleaved blocks use collision-free placeholders with strict round-trip validation;
+  - **Skeleton cache**: caches polished prose keyed by the detached core skeleton, enabling sub-millisecond zero-token hits when the same prompt wraps different logs or stack traces (re-polishing after undo automatically bypasses the cache).
+- **KV-prefix-aligned & signal-gated prompts.** Every layer and language shares an identical invariant system-prompt prefix to maximize provider-side prompt-cache hits, while paste rules, missing-info guidance, and full de-AI word lists attach dynamically only when needed.
+- **Boundary isolation, perspective guard & fact-anchor checks.** Drafts are wrapped in `<draft>` tags; standalone Chinese/English preambles, closing offers, and stray outer quotes are stripped, while leaked tier tags or chat-style replies are rejected. A code-level perspective guard fixes or strips assistant-voice inversions ("send me the code"), and a zero-cost hard-fact check verifies CLI flags, paths, URLs, regexes, versions, inline code, and unit-bound numbers (running at most one targeted repair if any were dropped).
+- **Thinking turned off when supported.** Whether following the conversation model or using a dedicated polish model, polish never inherits a high thinking effort from the conversation — it requests the model's no-thinking switch (`off` / `none` / `disabled` / `disable` / `false` / `0` / `no`) whenever advertised, falling back to lightweight levels (`minimal` / `low` / `xlow` / `fast` / `instant`) if offered, and to the model's default otherwise, with stale-while-revalidate caching for model metadata.
+- **De-AI writing cleanup (Chinese & English, signal-gated).** Core rules always enforce plain, direct wording; full Chinese (distilled from the MIT-licensed Humanizer-zh skill) and English AI-cliché lists (`delve`, `seamlessly`, `leverage`, etc.) attach automatically when cliché signals or longer human prose are detected, keeping real engineering terms intact.
+- **Clarifies missing intent without guessing.** A deterministic completeness gate appends missing-info guidance only when a standalone task truly lacks core intent, scope, or rules that workspace or pasted context cannot supply, locked to USER -> assistant voice; skipped for conservative drafts, attachments, explicit multi-clause specs, and self-contained edits or pasted-focus inspections.
 - **Generation-time invariants.** Enforces three strict invariants while writing: facts/numbers/paths/conditions/negations survive unchanged, nothing outside the chosen layer is added, and pasted blocks/placeholders stay identical character for character.
 
 ## Behaviour & Settings
@@ -83,8 +87,10 @@ This plugin registers **no `systemPrompt` section**, imports no `@deepseek-ai/*`
 ## Development
 
 ```bash
-npm run test:host        # Host half; needs no dependencies
-npm install && npm test  # Full suite: Host + Client (jsdom + React)
+npm run test:host                                        # Host half; needs no dependencies
+npm install && npm test                                  # Full suite: Host + Client (jsdom + React)
+node test/eval-tier.mjs offline --strict                 # Offline deterministic benchmark (52 default drafts)
+node test/eval-tier.mjs offline --corpus=blind --strict  # Offline deterministic benchmark (126 blind drafts)
 ```
 
 The Host suite drives the real `index.js` against a stub cordis context and asserts that it activates on a context with no `systemPrompt`. The Client suite renders the real `client.js` through a stub `window.__ModuleLoader__` with real React.
