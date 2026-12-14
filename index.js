@@ -790,6 +790,62 @@ function parseLayer(text) {
   return match ? match[1].toLowerCase() : null
 }
 
+const FAST_PASTE_LINE_RE = /^\[\[DSH_PASTE_[^\]]+\]\]$/
+const FAST_ACTION_VERB_RE =
+  /帮我|帮忙|请|改成|修改|修一下|修下|写一个|写个|加上|加个|实现|优化|重构|整理|翻译|生成|补一下|升级|部署|跑|运行|执行|\b(?:fix|change|add|write|implement|refactor|generate|translate|update|run)\b/i
+
+/**
+ * High-precision deterministic fast-path classifier. Returns `'conservative'`
+ * or `'expand'` only when the draft is unambiguous; returns `null` on anything
+ * borderline so Step 1 LLM classification decides.
+ *
+ * @param {string} maskedText
+ * @param {number} [blockCount]
+ * @returns {'conservative' | 'expand' | null}
+ */
+export function fastClassifyDraft(maskedText, blockCount = 0) {
+  const lines = String(maskedText)
+    .split(/\r\n?|\n/)
+    .map((l) => l.trim())
+    .filter((l) => l !== '')
+  let trailingPasteCount = 0
+  while (lines.length > 0 && FAST_PASTE_LINE_RE.test(lines[lines.length - 1])) {
+    lines.pop()
+    trailingPasteCount += 1
+  }
+  const prose = lines.join('\n').trim()
+  if (prose === '' || /[。.;；?!？！]\s*\S/.test(prose)) return null
+
+  if (!FAST_ACTION_VERB_RE.test(prose)) {
+    if (trailingPasteCount === 0) {
+      if (
+        /(?:是什么意思|是啥意思|为什么|啥区别|有什么区别|怎么理解|是不是有问题)[^\n]{0,40}[?？]$/.test(prose) ||
+        /^(?:what (?:is|are|does)|why (?:is|does|do)|how does)\b.+\?$/i.test(prose)
+      ) {
+        return 'conservative'
+      }
+    } else if (blockCount > 0 && !prose.includes('\n')) {
+      if (/(?:是什么意思|是啥意思|是不是有问题)[?？:：]?$/.test(prose)) {
+        return 'conservative'
+      }
+    }
+  }
+
+  if (
+    !/[?？]$/.test(prose) &&
+    !/(?:为什么|是什么意思|是啥意思|吗[？?]?$|报错)/.test(prose) &&
+    (/(?:改完|加完|调完|写完|然后|并|，|,)\s*(?:跑|运行|执行)(?:一下|下|一遍|个)?\s*(?:测试|单测|lint|基准|示例|验证)/.test(
+      prose,
+    ) ||
+      /^(?:跑|运行)(?:一下|下|一遍)\s*(?:测试|单测|lint)\b/.test(prose) ||
+      /\b(?:and\s+)?run\s+(?:the\s+)?(?:tests?|lint|benchmark)\b/i.test(prose))
+  ) {
+    return 'expand'
+  }
+
+  return null
+}
+
 const CLASSIFY_SAMPLE_LIMIT = 1000
 const CLASSIFY_HEAD = 600
 const CLASSIFY_TAIL = 300
@@ -1280,15 +1336,17 @@ async function polishDraft(
   const deadline = Date.now() + timeoutMs
   let suggestion
   try {
-    const layer = await classifyDraftLayer(llmCtx, {
-      prompt: masked,
-      provider,
-      model,
-      capabilities,
-      effectiveEffort,
-      signal,
-      deadline,
-    })
+    const layer =
+      fastClassifyDraft(masked, blocks.length) ??
+      (await classifyDraftLayer(llmCtx, {
+        prompt: masked,
+        provider,
+        model,
+        capabilities,
+        effectiveEffort,
+        signal,
+        deadline,
+      }))
     const remaining = deadline - Date.now()
     if (remaining <= 0) throw failed('the polish timed out', 'timeout')
 

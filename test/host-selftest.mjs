@@ -25,7 +25,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { apply, Config, inject, polishBlocks, polishClassifyPrompt } from '../index.js'
+import { apply, Config, fastClassifyDraft, inject, polishBlocks, polishClassifyPrompt } from '../index.js'
 
 const MAX_CHARS = 8000
 const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
@@ -1112,6 +1112,39 @@ describe('polish route', () => {
     const callsBeforeEvicted = model.polishCalls().length
     await postPolish(app.polishRoute(), { text: '帮我把按钮改成蓝色' })
     assert.equal(model.polishCalls().length, callsBeforeEvicted + 1, '33rd distinct entry evicted the oldest')
+    app.teardown()
+  })
+
+  it('fast-classifies unambiguous questions as conservative and explicit verification tasks as expand with zero false positives on tricky negatives', async () => {
+    assert.equal(fastClassifyDraft('这个报错是什么意思？', 0), 'conservative')
+    assert.equal(fastClassifyDraft('为什么 CI 上第二次构建没有走缓存？', 0), 'conservative')
+    assert.equal(fastClassifyDraft('这个报错是啥意思？\n[[DSH_PASTE_0]]', 1), 'conservative')
+    assert.equal(fastClassifyDraft('这个 JSON 样例是不是有问题：\n[[DSH_PASTE_0]]', 1), 'conservative')
+    assert.equal(fastClassifyDraft('What is the difference between map and flatMap?', 0), 'conservative')
+
+    assert.equal(fastClassifyDraft('改完跑一下测试确认没问题', 0), 'expand')
+    assert.equal(fastClassifyDraft('把依赖升到最新，然后跑一遍测试', 0), 'expand')
+    assert.equal(fastClassifyDraft('给这个 CLI 加 --dry-run，加完跑一遍示例确认输出对', 0), 'expand')
+    assert.equal(fastClassifyDraft('跑一下 lint 看还有啥问题', 0), 'expand')
+    assert.equal(fastClassifyDraft('Fix the CSV parser and run the tests', 0), 'expand')
+
+    for (const draft of [
+      '能帮我把这个超时改成 30 秒吗？',
+      '帮我写个周报，包含本周进度和下周计划',
+      '帮我解释一下我写的这段代码：\n[[DSH_PASTE_0]]',
+      '把这个 JSON 里的 timeout 改成 30 秒：\n[[DSH_PASTE_0]]',
+      '把这段日志整理一下，顺便说下为什么会超时？',
+      '我改完跑了一下测试，为什么还是报错？',
+      'What is the difference between map and flatMap? Also generate a benchmark script?',
+    ]) {
+      assert.equal(fastClassifyDraft(draft, draft.includes('DSH_PASTE') ? 1 : 0), null, `must not fast-path: ${draft}`)
+    }
+
+    const model = fakeModel({ classifyText: 'STANDARD' })
+    const app = await boot({ model })
+    await postPolish(app.polishRoute(), { text: '这个报错是什么意思？' })
+    assert.equal(model.classifyCalls().length, 0, 'fast-path must skip Step 1 LLM call')
+    assert.match(model.polishCalls()[0].system, /Layer: CONSERVATIVE/)
     app.teardown()
   })
 })
