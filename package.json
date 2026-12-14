@@ -1,6 +1,6 @@
 {
   "name": "dsh-chat-polish",
-  "version": "0.1.1",
+  "version": "1.0.2",
   "description": "Polish the chat draft in place from a sparkle chip in the composer, with the model picking the layer for each draft.",
   "license": "MIT",
   "author": "KeyboardPrince",
