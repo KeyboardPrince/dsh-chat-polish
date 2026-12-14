@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-chat-polish',
   factory(require) {
     const React = require('react')
-    const { createElement: h, useCallback, useEffect, useRef, useState } = React
+    const { createElement: h, useCallback, useEffect, useMemo, useRef, useState } = React
 
     /** Document-relative, so it survives a non-root mount prefix. */
     const POLISH_ROUTE = 'api/dsh-chat-polish.polish'
@@ -110,15 +110,26 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Characters a human would count, i.e. Unicode code points.
+     * True when `value` exceeds `max` Unicode code points.
      *
      * Must agree with the Host's cap, which counts the same way. `String#length`
      * counts UTF-16 code units, so an emoji counts as two.
      */
-    function countCharacters(value) {
+    function exceedsCharLimit(value, max) {
+      const str = String(value)
+      if (str.length <= max) return false
+      if (str.length > max * 2) return true
       let count = 0
-      for (const _ of String(value)) count += 1
-      return count
+      for (let i = 0; i < str.length; i += 1) {
+        const code = str.charCodeAt(i)
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+          const next = str.charCodeAt(i + 1)
+          if (next >= 0xdc00 && next <= 0xdfff) i += 1
+        }
+        count += 1
+        if (count > max) return true
+      }
+      return false
     }
 
     /**
@@ -137,8 +148,28 @@ window.__ModuleLoader__.load({
      * when the draft has text, with no setting that can hide it.
      */
     const PolishIcon = function PolishIcon({ t, useInput, inputActions, useProjection, notify }) {
-      const input = useInput((s) => s)
-      const draft = input?.draft ?? ''
+      const [busy, setBusy] = useState(false)
+      const [undo, setUndo] = useState(null)
+      // Hover rides component state: the chip is inline-styled, and :hover
+      // needs a stylesheet the plugin does not have. All hooks sit ABOVE the
+      // empty-draft early return — a hook after a conditional return changes
+      // the hook count the moment the draft empties (send clears it), React
+      // throws, and the slot error boundary abdicates the entry for good.
+      const [hovered, setHovered] = useState(null)
+      const inFlightRef = useRef(null)
+      const notifyRef = useRef(notify)
+      notifyRef.current = notify
+      const inputRef = useRef(null)
+      const actionsRef = useRef(null)
+      actionsRef.current = inputActions
+      const activeWatch = busy || undo !== null
+      const draftSignal = useInput((s) => {
+        inputRef.current = s
+        const d = s?.draft ?? ''
+        return activeWatch ? d : d.trim() !== ''
+      })
+      const hasDraft = typeof draftSignal === 'string' ? draftSignal.trim() !== '' : Boolean(draftSignal)
+      const draft = typeof draftSignal === 'string' ? draftSignal : (inputRef.current?.draft ?? '')
       // The modelSelection projection delivers the VIEW `{ lastUsed, next }`
       // (each a `{provider, model, reasoningEffort?}` or null) — the shipped
       // consumer unwraps `next ?? lastUsed` and so must this seat. Sending the
@@ -146,15 +177,6 @@ window.__ModuleLoader__.load({
       // fields, not selection fields) and the route would reject it as a
       // half-pair: the "polish request was rejected" toast.
       const selection = useProjection('modelSelection', (view) => view?.next ?? view?.lastUsed ?? null)
-      const [busy, setBusy] = useState(false)
-      const [undo, setUndo] = useState(null)
-      const inFlightRef = useRef(null)
-      const notifyRef = useRef(notify)
-      notifyRef.current = notify
-      const inputRef = useRef(null)
-      const actionsRef = useRef(null)
-      inputRef.current = input
-      actionsRef.current = inputActions
 
       // Cleanup: an in-flight polish must not outlive the button (a Session
       // switch unmounts it), and its abort reaches the Host's llm call.
@@ -219,7 +241,7 @@ window.__ModuleLoader__.load({
         const t0 = t
         const text = inputRef.current?.draft ?? ''
         if (text.trim() === '') return
-        if (countCharacters(text) > MAX_POLISH_CHARS) {
+        if (exceedsCharLimit(text, MAX_POLISH_CHARS)) {
           notifyRef.current?.('error', t0 ? t0('polishTooLong', { max: MAX_POLISH_CHARS }) : 'too long')
           return
         }
@@ -301,16 +323,9 @@ window.__ModuleLoader__.load({
         setUndo(null)
       }, [undo, replaceDraft, t])
 
-      // Hover rides component state: the chip is inline-styled, and :hover
-      // needs a stylesheet the plugin does not have. The hook sits ABOVE the
-      // empty-draft early return — a hook after a conditional return changes
-      // the hook count the moment the draft empties (send clears it), React
-      // throws, and the slot error boundary abdicates the entry for good.
-      const [hovered, setHovered] = useState(null)
-
       // Empty draft: no icon at all, so the seat renders nothing rather than a
       // greyed button.
-      if (draft.trim() === '') return null
+      if (!hasDraft) return null
 
       // Both chips keep the composer's 28x28 round-seat geometry, but rest
       // quiet: transparent until hovered — the background is a hover
@@ -588,7 +603,7 @@ window.__ModuleLoader__.load({
         ;(checked ?? rows[0])?.focus()
       }, [menuOpen])
 
-      const entry = findModelEntry(catalog.groups, selected)
+      const entry = useMemo(() => findModelEntry(catalog.groups, selected), [catalog.groups, selected])
       const isLoading = catalog.status === 'loading'
       const triggerLabel = isLoading
         ? loadingLabel
@@ -674,27 +689,46 @@ window.__ModuleLoader__.load({
         }
       }, [selected])
 
-      const totalModels = catalog.groups.reduce((sum, g) => sum + (g.models?.length ?? 0), 0)
+      const totalModels = useMemo(
+        () => catalog.groups.reduce((sum, g) => sum + (g.models?.length ?? 0), 0),
+        [catalog.groups],
+      )
+      const indexedGroups = useMemo(
+        () =>
+          catalog.groups.map((group) => ({
+            group,
+            nameLower: group.name.toLowerCase(),
+            idLower: group.id.toLowerCase(),
+            models: (group.models ?? []).map((m) => ({
+              model: m,
+              nameLower: m.name.toLowerCase(),
+              idLower: m.id.toLowerCase(),
+            })),
+          })),
+        [catalog.groups],
+      )
       const trimmedQuery = query.trim().toLowerCase()
-      const showFollow = trimmedQuery === '' || followLabel.toLowerCase().includes(trimmedQuery)
-      const filteredGroups =
-        trimmedQuery === ''
-          ? catalog.groups
-          : catalog.groups
-              .map((group) => {
-                const groupMatch =
-                  group.name.toLowerCase().includes(trimmedQuery) ||
-                  group.id.toLowerCase().includes(trimmedQuery)
-                const models = groupMatch
-                  ? group.models ?? []
-                  : (group.models ?? []).filter(
-                      (m) =>
-                        m.name.toLowerCase().includes(trimmedQuery) ||
-                        m.id.toLowerCase().includes(trimmedQuery),
-                    )
-                return models.length > 0 ? { ...group, models } : null
-              })
-              .filter((g) => g !== null)
+      const showFollow = useMemo(
+        () => trimmedQuery === '' || followLabel.toLowerCase().includes(trimmedQuery),
+        [followLabel, trimmedQuery],
+      )
+      const filteredGroups = useMemo(() => {
+        if (trimmedQuery === '') return catalog.groups
+        return indexedGroups
+          .map((item) => {
+            const groupMatch =
+              item.nameLower.includes(trimmedQuery) || item.idLower.includes(trimmedQuery)
+            const models = groupMatch
+              ? item.group.models ?? []
+              : item.models
+                  .filter(
+                    (m) => m.nameLower.includes(trimmedQuery) || m.idLower.includes(trimmedQuery),
+                  )
+                  .map((m) => m.model)
+            return models.length > 0 ? { ...item.group, models } : null
+          })
+          .filter((g) => g !== null)
+      }, [catalog.groups, indexedGroups, trimmedQuery])
 
       // --- host-token styles (docs/dsh-ui-spec.md §5, §9) ---------------------
       const labelStyle = {

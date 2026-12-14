@@ -293,7 +293,7 @@ async function mountIcon({
     listeners.forEach((l) => l())
   }
   const useInput = (selector) =>
-    selector(deps.React.useSyncExternalStore(subscribe, getSnapshot))
+    deps.React.useSyncExternalStore(subscribe, () => selector(getSnapshot()))
   const applied = []
   const insertCalls = []
   const setDraftCalls = []
@@ -325,10 +325,15 @@ async function mountIcon({
     useProjection: (key, selector) => (key === 'modelSelection' ? selector(modelSelection) : selector(undefined)),
     notify: (level, text) => notices.push({ level, text }),
   }
+  let renders = 0
+  const CountedSeat = (p) => {
+    renders += 1
+    return Seat(p)
+  }
   const root = deps.createRoot(iconContainer)
   const render = () =>
     deps.act(() => {
-      root.render(deps.React.createElement(Seat, props))
+      root.render(deps.React.createElement(CountedSeat, props))
     })
   render()
   await base.flush()
@@ -358,6 +363,7 @@ async function mountIcon({
       )
     },
     rerender: render,
+    renderCount: () => renders,
     clickPolish: () =>
       deps.act(async () => {
         icon.polishButton.dispatchEvent(new base.dom.window.MouseEvent('click', { bubbles: true }))
@@ -722,6 +728,45 @@ describe('composer seat', { skip }, () => {
     assert.ok(icon.polishButton.querySelector('svg'), 'a glyph is back once the call ended')
     icon.unmountIcon()
   })
+
+  it('does not re-render PolishIcon on idle keystrokes once draft is non-empty, and still sends latest draft on click', async () => {
+    let sentBody = null
+    const icon = await mountIcon({
+      draft: 'a',
+      attachments: ['att-1'],
+      fetchImpl: async (_url, init) => {
+        sentBody = JSON.parse(init.body)
+        return jsonResponse({ ok: true, text: 'polished' })
+      },
+    })
+    const baseline = icon.renderCount()
+    for (let i = 0; i < 50; i += 1) icon.setDraft(`a${'x'.repeat(i + 1)}`)
+    assert.equal(icon.renderCount(), baseline, 'idle edits on a non-empty draft must not re-render')
+    await icon.clickPolish()
+    await icon.flush()
+    assert.equal(sentBody.text, `a${'x'.repeat(50)}`)
+    assert.equal(sentBody.attachments, true)
+    icon.unmountIcon()
+  })
+
+  it('accepts 8000 emoji code points and rejects 8001 without firing fetch', async () => {
+    let fetches = 0
+    const icon = await mountIcon({
+      draft: '😀'.repeat(8000),
+      fetchImpl: async () => {
+        fetches += 1
+        return jsonResponse({ ok: true, text: 'ok' })
+      },
+    })
+    await icon.clickPolish()
+    await icon.flush()
+    assert.equal(fetches, 1)
+    icon.setDraft('😀'.repeat(8001))
+    await icon.clickPolish()
+    await icon.flush()
+    assert.equal(fetches, 1, '8001 code points must be rejected client-side')
+    icon.unmountIcon()
+  })
 })
 
 describe('bundle model picker', { skip }, () => {
@@ -898,5 +943,43 @@ describe('bundle model picker', { skip }, () => {
     const en = JSON.parse(await readFile(join(here, '..', 'locale', 'en.json'), 'utf8'))
     assert.deepEqual(Object.keys(zh), ['meta'])
     assert.deepEqual(Object.keys(en), ['meta'])
+  })
+
+  it('memoizes model-picker filtering across hover re-renders', async () => {
+    let filteredOutReads = 0
+    const models = Array.from({ length: 200 }, (_, i) => {
+      const id = `model-${i}`
+      const name = `Model ${i}`
+      if (i < 199) {
+        return {
+          id,
+          get name() {
+            filteredOutReads += 1
+            return name
+          },
+        }
+      }
+      return { id, name }
+    })
+    const cfg = await mountConfig({
+      catalogImpl: () =>
+        Promise.resolve(jsonResponse({ ok: true, groups: [{ id: 'prov-a', name: 'Provider A', models }], saved: null })),
+    })
+    await cfg.click(cfg.trigger)
+    const { Simulate } = await import('react-dom/test-utils')
+    await deps.act(async () => {
+      Simulate.change(cfg.searchInput, { target: { value: 'model-199' } })
+    })
+    assert.equal(cfg.rows().length, 1)
+    const readsAfterSearch = filteredOutReads
+    const targetRow = cfg.rowByText('Model 199')
+    for (let i = 0; i < 50; i += 1) {
+      await deps.act(async () => {
+        targetRow.dispatchEvent(new cfg.dom.window.MouseEvent('mouseover', { bubbles: true }))
+        targetRow.dispatchEvent(new cfg.dom.window.MouseEvent('mouseout', { bubbles: true }))
+      })
+    }
+    assert.equal(filteredOutReads, readsAfterSearch, 'hovering must not re-filter hidden models')
+    cfg.unmountConfig()
   })
 })
