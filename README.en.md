@@ -14,7 +14,7 @@ No menu and no settings by default — one click routes clear drafts in under a 
 
 ## Install
 
-Requires DeepSeek Harness `>=0.2.1-rc.2 <0.4.0-0` (declared in `package.json#engines.dsh`) and Node.js 18+. Choose any of the three methods below.
+Requires DeepSeek Harness `>=0.2.1-rc.2 <0.4.0-0` (declared in `package.json#engines.dsh`, loaded on `0.3.0-rc.3`) and Node.js 18+. Choose any of the three methods below.
 
 ### Option 1: npm package (recommended)
 
@@ -65,7 +65,7 @@ Type any text in the chat composer: a sparkle polish icon appears next to the mo
 - **Boundary isolation, perspective guard & fact-anchor checks.** Drafts are wrapped in `<draft>` tags; standalone Chinese/English preambles, closing offers, and stray outer quotes are stripped, while leaked tier tags or chat-style replies are rejected. A code-level perspective guard fixes or strips assistant-voice inversions ("send me the code"), and a zero-cost hard-fact check verifies CLI flags, paths, URLs, regexes, versions, inline code, and unit-bound numbers (running at most one targeted repair if any were dropped).
 - **Thinking turned off.** Whether following the conversation model or using a dedicated polish model, polish never inherits the conversation's thinking effort — it requests the model's no-thinking switch (`off` / `none` / `disabled` / `disable` / `false` / `0` / `no`) whenever advertised, and otherwise sends no reasoning-effort field at all (never a lightweight thinking budget like `low` / `minimal`), with stale-while-revalidate caching for model metadata.
 - **De-AI writing cleanup (Chinese & English, signal-gated).** Core rules always enforce plain, direct wording; full Chinese (distilled from the MIT-licensed Humanizer-zh skill) and English AI-cliché lists (`delve`, `seamlessly`, `leverage`, etc.) attach automatically when cliché signals or longer human prose are detected, keeping real engineering terms intact.
-- **Clarifies missing intent without guessing.** A deterministic completeness gate appends missing-info guidance only when a standalone task truly lacks core intent, scope, or rules that workspace or pasted context cannot supply, locked to USER -> assistant voice; skipped for conservative drafts, attachments, explicit multi-clause specs, and self-contained edits or pasted-focus inspections.
+- **Clarifies missing intent without guessing.** A deterministic completeness gate appends missing-info guidance only when a standalone task truly lacks core intent, scope, or rules that workspace or pasted context cannot supply, locked to USER -> assistant voice; if the model omits the confirmation line, a code-level fallback appends a standard one (never duplicated); skipped for conservative drafts, attachments, explicit multi-clause specs, and self-contained edits or pasted-focus inspections.
 - **Generation-time invariants.** Enforces three strict invariants while writing: facts/numbers/paths/conditions/negations survive unchanged, nothing outside the chosen layer is added, and pasted blocks/placeholders stay identical character for character.
 
 ## Behaviour & Settings
@@ -96,6 +96,14 @@ node test/eval-tier.mjs offline --corpus=blind --strict  # Offline deterministic
 The Host suite drives the real `index.js` against a stub cordis context and asserts that it activates on a context with no `systemPrompt`. The Client suite renders the real `client.js` through a stub `window.__ModuleLoader__` with real React.
 
 Coding conventions live in [AGENTS.md](AGENTS.md) and project terms in [GLOSSARY.md](GLOSSARY.md).
+
+## Changelog
+
+### 0.1.3
+
+- Thinking off: request the model's own no-thinking switch (`off` / `none` / ...) when advertised; otherwise send no reasoning-effort field at all (no more `low` / `minimal` requests).
+- Clarify fallback: when the deterministic gate says a confirmation is needed but the model omits it, a code-level fallback appends one standard confirmation sentence (no duplication); fixed the regex that misclassified “加个验证码”.
+- Compatibility: confirmed to load on DSH `0.3.0-rc.3` (`engines.dsh` stays `>=0.2.1-rc.2 <0.4.0-0`).
 
 ## License
 
