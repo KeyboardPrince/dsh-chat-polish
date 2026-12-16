@@ -722,7 +722,6 @@ function restoreFencedBlocks(text, blocks) {
  * this set only decides whether asking is possible at all.
  */
 const NO_THINKING_EFFORTS = new Set(['off', 'none', 'disabled', 'disable', 'false', '0', 'no'])
-const LOW_THINKING_EFFORTS = ['minimal', 'low', 'xlow', 'fast', 'instant']
 const POLISH_MAX_TOKENS_CAP = 32768
 const EMPTY_EFFORT_TTL_MS = 600_000
 const MAX_EMPTY_EFFORT_ENTRIES = 64
@@ -950,14 +949,13 @@ async function resolveModelCapabilities(llmCtx, provider, model) {
       : []
     const declaredDefault = reasoning?.defaultEffort
     const defaultEffort = efforts.includes(declaredDefault) ? declaredDefault : null
-    // Ask for the model's OWN id (matched case-insensitively against known
-    // off/minimal/low labels, preserving the exact spelling the model declared).
+    // Ask only for the model's OWN off switch (matched case-insensitively
+    // against known off labels, preserving the exact spelling declared).
+    // Never downgrade to low/minimal: those are still thinking budgets, and
+    // polish must stay non-thinking. Models without an off switch get no
+    // reasoningEffort field at all (their channel default applies).
     const offEffort = efforts.find((id) => NO_THINKING_EFFORTS.has(id.toLowerCase()))
-    const preferredEffort =
-      offEffort ??
-      LOW_THINKING_EFFORTS.map((target) => efforts.find((id) => id.toLowerCase() === target)).find(
-        (id) => id !== undefined,
-      )
+    const preferredEffort = offEffort
     const declaredMaxTokens = info.defaultMaxTokens
     const maxTokens =
       typeof declaredMaxTokens === 'number' && Number.isSafeInteger(declaredMaxTokens) && declaredMaxTokens > 0
@@ -1099,8 +1097,8 @@ async function rewritePrompt(
     throw failed('no model is selected in this profile', 'unavailable')
   }
 
-  // Always ask for "off" (or minimal/low) when the model offers it, and
-  // otherwise let the channel use its own default.
+  // Request only the model's own no-thinking switch when it advertises one;
+  // otherwise leave reasoningEffort unset so no thinking budget is requested.
   const caps = capabilities ?? (await resolveModelCapabilities(llmCtx, provider, model))
   const effectiveEffort =
     passedEffectiveEffort !== undefined || effortBypassed ? passedEffectiveEffort : caps.preferredEffort
@@ -1727,7 +1725,7 @@ const POLISH_DEAI_EN =
 const CLARIFY_EXPLICIT_TRANSFORM_RE =
   /翻译成|改成|改小|改大|调小|调大|换成|整理成|总结成|转换为|转为|改为|替换成|\b(?:translate|convert|rename|change|replace|format|update|summarize)\b.{1,48}\b(?:to|into|with)\b/i
 const CLARIFY_EXPLICIT_SPEC_RE =
-  /(?:^|[\s(（])--[A-Za-z0-9][A-Za-z0-9_-]*|\/(?:\\.|[^/\n\s])+\/[gimsuyd]+|`[^`\n]{2,}`|提取.{1,24}(?:的|里|中)|\bextract\s+\S.{1,30}\bfrom\b|升到最新|升级.{0,12}(?:依赖|版本)|漏了|\b(?:upgrade|update)\s+(?:all\s+)?dependencies\b|(?:加个|加上|添加).{1,12}(?:验证码|按钮|开关|参数|字段)|\badd\s+(?:a\s+|an\s+)?[\w-]+\s+(?:toggle|button|flag|field|option)\s+to\b/i
+  /(?:^|[\s(（])--[A-Za-z0-9][A-Za-z0-9_-]*|\/(?:\\.|[^/\n\s])+\/[gimsuyd]+|`[^`\n]{2,}`|提取.{1,24}(?:的|里|中)|\bextract\s+\S.{1,30}\bfrom\b|升到最新|升级.{0,12}(?:依赖|版本)|漏了|\b(?:upgrade|update)\s+(?:all\s+)?dependencies\b|(?:加个|加上|添加).{0,12}(?:验证码|按钮|开关|参数|字段)|\badd\s+(?:a\s+|an\s+)?[\w-]+\s+(?:toggle|button|flag|field|option)\s+to\b/i
 const CLARIFY_CONCRETE_WRITING_RE =
   /(?:写一封|写个|起草).{1,24}(?:致歉邮件|通知邮件|公告|周报.{1,24}(?:包含|涵盖))|\bwrite\s+(?:a\s+)?(?:short\s+)?(?:release|apology|announcement)\s+(?:email|note)\s+for\b/i
 const CLARIFY_PASTE_FOCUS_RE =
@@ -2132,6 +2130,40 @@ export function fixPerspectiveInversion(original, polished, { allowClarify = fal
   return `${head}${sep}${safeClarify}`.trim()
 }
 
+const CLARIFY_PRESENT_RE =
+  /^\s*(?:(?:请(?:先|你)?|麻烦(?:先|你)?)(?:确认|告知|说明|提供|补充|明确)|(?:开始前|动手前|动手之前|开始之前|在开始之前)[^。！？\n]{0,24}(?:确认|告知|说明|提供|补充|明确)|(?:please\s+)?(?:confirm|clarify)\b[^.\n]{0,48}(?:with me|before (?:starting|you start|I start|proceeding))|please confirm)/i
+
+/**
+ * Deterministic floor for the missing-information gate: when the gate says a
+ * confirmation line is required, guarantee the finished core ends with one
+ * even if a non-thinking model omitted it. No-op when the model already wrote
+ * one or when the gate is closed.
+ *
+ * @param {string} original
+ * @param {string} polished
+ * @param {{ allowClarify?: boolean, lang?: 'zh' | 'en' | 'mixed' }} [options]
+ * @returns {string}
+ */
+export function ensureClarifyLine(original, polished, { allowClarify = false, lang = 'zh' } = {}) {
+  const out = String(polished).trim()
+  if (!allowClarify || out === '') return out
+  // Only the closing sentences can satisfy the gate; a confirmation-looking
+  // phrase inside the body (e.g. a quoted button label "请确认订单") is not a
+  // clarification line, and wording that already existed in the draft is not
+  // an added clarification either.
+  const sentences = out.split(/(?<=[。！？!?])|\n+/).map((part) => part.trim()).filter(Boolean)
+  const existing = sentences.slice(-2).some((sentence) => {
+    const match = sentence.match(CLARIFY_PRESENT_RE)
+    return match !== null && !String(original).includes(match[0].trim())
+  })
+  if (existing) return out
+  const line =
+    lang === 'en'
+      ? 'Please confirm the unclear details with me before starting.'
+      : '开始前请先向我确认缺失的具体信息。'
+  return `${out}${lang === 'en' ? ' ' : '\n'}${line}`.trim()
+}
+
 const ARABIC_TO_ZH_NUM = new Map([
   ['0', ['零', '〇']],
   ['1', ['一', '壹']],
@@ -2404,8 +2436,8 @@ async function polishDraft(
     return normalizedForCache
   }
 
-  // Always turn off thinking (or fall back to minimal/low) when supported,
-  // skipping any effort remembered as returning empty output.
+  // Turn off thinking via the model's own switch when advertised (never a
+  // low/minimal thinking budget), skipping any switch remembered as empty.
   if (capabilities === null) {
     capabilities = capabilitiesCache
       ? await getCachedCapabilities(llmCtx, provider, model, capabilitiesCache)
@@ -2549,11 +2581,12 @@ async function polishDraft(
   if (wrapper !== null) {
     throw failed(`the model replied about the draft instead of polishing it: ${wrapper}`, 'model-output')
   }
-  const restored = reattachEdgeBlocks(perspectiveSafeCore, edge)
+  const clarifiedCore = ensureClarifyLine(edge.coreText, perspectiveSafeCore, { allowClarify, lang })
+  const restored = reattachEdgeBlocks(clarifiedCore, edge)
   if (exceedsCharLimit(restored, MAX_RESULT_CHARS)) {
     throw failed(`the polished draft exceeds ${MAX_RESULT_CHARS} characters`, 'model-output')
   }
-  if (polishCache && cacheKey) setCachedPolish(polishCache, cacheKey, perspectiveSafeCore)
+  if (polishCache && cacheKey) setCachedPolish(polishCache, cacheKey, clarifiedCore)
   return restored
 }
 

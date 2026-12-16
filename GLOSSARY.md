@@ -9,8 +9,10 @@ draft into a clearer version of itself, and the plugin remembers nothing.
 One click on the composer's sparkle icon that rewrites the chat draft into a
 clear, complete message and replaces the draft in place. By default it follows
 the session's model selection (or the optional `polishModel` configured on the
-plugin's detail page), and always requests no-thinking / lightweight 思考档位
-when supported instead of inheriting the conversation's thinking effort.
+plugin's detail page), and always avoids thinking: it requests the model's own
+no-thinking switch when advertised, otherwise sends no reasoning-effort field
+(never a low/minimal thinking budget), instead of inheriting the conversation's
+thinking effort.
 _Avoid_: AI 修改（that is the prompt editor's rewrite）、优化输入、改写
 
 **润色档 / Polish layer**:

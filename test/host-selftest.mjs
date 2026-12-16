@@ -32,6 +32,7 @@ import {
   detachEdgeBlocks,
   detectDraftLanguage,
   extractHardFactAnchors,
+  ensureClarifyLine,
   extractPastedBlocks,
   fastClassifyDraft,
   findMissingFactAnchors,
@@ -521,7 +522,7 @@ describe('polish route', () => {
     const app2 = await boot({ model: emptyAfterTag })
     const res2 = await postPolish(app2.polishRoute(), { text: '优化一下性能' })
     assert.equal(res2.status, 200)
-    assert.equal(res2.body.text, '请帮我优化性能。')
+    assert.equal(res2.body.text, '请帮我优化性能。\n开始前请先向我确认缺失的具体信息。')
     assert.equal(emptyAfterTag.polishCalls().length, 2)
     app2.teardown()
 
@@ -540,12 +541,12 @@ describe('polish route', () => {
     const codeBlock = '```js\nconsole.log(1)\n```'
     const model = fakeModel({
       classifyText: 'EXPAND',
-      chunks: [{ type: 'text-delta', index: 0, text: '请帮我解释一下我写的这段代码：' }],
+      chunks: [{ type: 'text-delta', index: 0, text: '请帮我整理一下下面这段代码，并说明报错原因：' }],
     })
     const app = await boot({ model, routingMode: 'two-step' })
-    const { status, body } = await postPolish(app.polishRoute(), { text: `帮我解释一下我写的这段代码：\n${codeBlock}` })
+    const { status, body } = await postPolish(app.polishRoute(), { text: `把下面这段代码整理一下，顺便说下为什么会报错：\n${codeBlock}` })
     assert.equal(status, 200)
-    assert.equal(body.text, `请帮我解释一下我写的这段代码：\n${codeBlock}`)
+    assert.equal(body.text, `请帮我整理一下下面这段代码，并说明报错原因：\n${codeBlock}`)
     const classifyCall = model.classifyCalls()[0]
     assert.equal(classifyCall.temperature, 0)
     assert.equal(classifyCall.maxTokens, 32)
@@ -588,7 +589,7 @@ describe('polish route', () => {
     const long = '字'.repeat(6000)
     const model = fakeModel({ chunks: [{ type: 'text-delta', index: 0, text: long }] })
     const app = await boot({ model })
-    const { status, body } = await postPolish(app.polishRoute(), { text: '写个脚本' })
+    const { status, body } = await postPolish(app.polishRoute(), { text: '把这个按钮改小一点' })
     assert.equal(status, 200)
     assert.equal(body.text, long)
     app.teardown()
@@ -653,7 +654,7 @@ describe('polish route', () => {
       ],
     })
     const app = await boot({ model })
-    const { status, body } = await postPolish(app.polishRoute(), { text: '帮我看看' })
+    const { status, body } = await postPolish(app.polishRoute(), { text: '把超时改成 30 秒' })
     assert.equal(status, 200)
     assert.equal(body.text, '一个清晰的请求')
     assert.equal(model.polishCalls()[0].reasoningEffort, 'off')
@@ -669,7 +670,7 @@ describe('polish route', () => {
     })
     const app = await boot({ model })
     const { status, body } = await postPolish(app.polishRoute(), {
-      text: '帮我看看',
+      text: '把超时改成 30 秒',
       selection: { provider: 'p', model: 'm', effort: 'light' },
     })
     assert.equal(status, 200)
@@ -785,7 +786,7 @@ describe('polish route', () => {
     })
     const app2 = await boot({ model: faithful })
     const preserved = await postPolish(app2.polishRoute(), {
-      text: '帮忙看下配置\n如需进一步调整请告诉我？',
+      text: '把超时改成 30 秒\n如需进一步调整请告诉我？',
     })
     assert.equal(preserved.status, 200)
     assert.equal(preserved.body.text, '请帮忙看一下配置。\n如需进一步调整请告诉我？')
@@ -803,7 +804,7 @@ describe('polish route', () => {
       ],
     })
     const app1 = await boot({ model: chatty })
-    const stripped = await postPolish(app1.polishRoute(), { text: 'explain this error' })
+    const stripped = await postPolish(app1.polishRoute(), { text: 'translate this text to French' })
     assert.equal(stripped.status, 200)
     assert.equal(stripped.body.text, 'Please explain this error.')
     app1.teardown()
@@ -819,7 +820,7 @@ describe('polish route', () => {
     })
     const app2 = await boot({ model: faithful })
     const accepted = await postPolish(app2.polishRoute(), {
-      text: 'review this PR\nLet me know if you need anything else.',
+      text: 'translate this text to French\nLet me know if you need anything else.',
     })
     assert.equal(accepted.status, 200)
     assert.equal(accepted.body.text, 'Could you review this PR?\nLet me know if you need anything else.')
@@ -832,7 +833,7 @@ describe('polish route', () => {
         chunks: [{ type: 'text-delta', index: 0, text: '好的，以下是润色后的版本：\n请检查这个接口的超时设置。' }],
       }),
     })
-    const resZh = await postPolish(zhStandalone.polishRoute(), { text: '看下接口超时' })
+    const resZh = await postPolish(zhStandalone.polishRoute(), { text: '把接口超时改成 30 秒' })
     assert.equal(resZh.status, 200)
     assert.equal(resZh.body.text, '请检查这个接口的超时设置。')
     zhStandalone.teardown()
@@ -842,7 +843,7 @@ describe('polish route', () => {
         chunks: [{ type: 'text-delta', index: 0, text: 'Here is the polished version:\nPlease check the timeout config.' }],
       }),
     })
-    const resEn = await postPolish(enStandalone.polishRoute(), { text: 'check timeout' })
+    const resEn = await postPolish(enStandalone.polishRoute(), { text: 'change timeout to 30 seconds' })
     assert.equal(resEn.status, 200)
     assert.equal(resEn.body.text, 'Please check the timeout config.')
     enStandalone.teardown()
@@ -852,7 +853,7 @@ describe('polish route', () => {
         chunks: [{ type: 'text-delta', index: 0, text: '好的，以下是润色后的版本：请检查接口超时。' }],
       }),
     })
-    const resInline = await postPolish(inlinePreamble.polishRoute(), { text: '看下接口超时' })
+    const resInline = await postPolish(inlinePreamble.polishRoute(), { text: '把接口超时改成 30 秒' })
     assert.equal(resInline.status, 502)
     assert.match(resInline.body.message, /chat preamble/)
     inlinePreamble.teardown()
@@ -862,7 +863,7 @@ describe('polish route', () => {
         chunks: [{ type: 'text-delta', index: 0, text: '需要我再调整吗？' }],
       }),
     })
-    const resOfferOnly = await postPolish(offerOnly.polishRoute(), { text: '看下接口超时' })
+    const resOfferOnly = await postPolish(offerOnly.polishRoute(), { text: '把接口超时改成 30 秒' })
     assert.equal(resOfferOnly.status, 502)
     assert.match(resOfferOnly.body.message, /offer to keep adjusting/)
     offerOnly.teardown()
@@ -872,7 +873,7 @@ describe('polish route', () => {
         chunks: [{ type: 'text-delta', index: 0, text: '好的，以下是润色后的版本：' }],
       }),
     })
-    const resPreambleOnly = await postPolish(preambleOnly.polishRoute(), { text: '看下接口超时' })
+    const resPreambleOnly = await postPolish(preambleOnly.polishRoute(), { text: '把接口超时改成 30 秒' })
     assert.equal(resPreambleOnly.status, 502)
     assert.match(resPreambleOnly.body.message, /chat preamble/)
     preambleOnly.teardown()
@@ -883,7 +884,7 @@ describe('polish route', () => {
       chunks: [{ type: 'text-delta', index: 0, text: '<draft>\n请帮我排查这个报错。\n</draft>' }],
     })
     const app = await boot({ model })
-    const { status, body } = await postPolish(app.polishRoute(), { text: '帮我看看报错' })
+    const { status, body } = await postPolish(app.polishRoute(), { text: '把超时改成 30 秒' })
     assert.equal(status, 200)
     assert.equal(body.text, '请帮我排查这个报错。')
     app.teardown()
@@ -892,7 +893,7 @@ describe('polish route', () => {
   it('detaches edge blocks verbatim and masks interleaved fenced code blocks with placeholders', async () => {
     const codeBlock = "```js\nconst money = '$& $$ $1';\n  if (a > b) {\n    return 1;\n  }\n```"
     const tildeBlock = '~~~\nline1\n  line2\n~~~'
-    const draft = `帮我看下这段代码：\n${codeBlock}\n还有日志：\n${tildeBlock}`
+    const draft = `帮我检查这段代码：\n${codeBlock}\n还有日志：\n${tildeBlock}`
     const model = fakeModel({
       chunks: [
         {
@@ -990,14 +991,14 @@ describe('polish route', () => {
     app.teardown()
   })
 
-  it('falls back to minimal or low reasoning effort when no off switch is advertised, and leaves undefined when only medium/high exist', async () => {
+  it('never requests a thinking effort when no off switch is advertised (no low/minimal downgrade)', async () => {
     const lowModel = fakeModel({
       modelInfo: { reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }], defaultEffort: 'high' } },
     })
     const app1 = await boot({ model: lowModel, routingMode: 'two-step' })
     await postPolish(app1.polishRoute(), { text: '优化一下性能' })
-    assert.equal(lowModel.classifyCalls()[0].reasoningEffort, 'low')
-    assert.equal(lowModel.polishCalls()[0].reasoningEffort, 'low')
+    assert.equal(lowModel.classifyCalls()[0].reasoningEffort, undefined, 'no classify thinking budget is sent')
+    assert.equal(lowModel.polishCalls()[0].reasoningEffort, undefined, 'no polish thinking budget is sent')
     app1.teardown()
 
     const minimalModel = fakeModel({
@@ -1005,7 +1006,7 @@ describe('polish route', () => {
     })
     const app2 = await boot({ model: minimalModel })
     await postPolish(app2.polishRoute(), { text: '帮我改一下这句话' })
-    assert.equal(minimalModel.polishCalls()[0].reasoningEffort, 'minimal')
+    assert.equal(minimalModel.polishCalls()[0].reasoningEffort, undefined)
     app2.teardown()
 
     const highOnlyModel = fakeModel({
@@ -1065,7 +1066,7 @@ describe('polish route', () => {
   it('caps Step 1 maxTokens to 32 only when offEffort is actually sent, never starving reasoning or unknown models', async () => {
     for (const [label, modelInfo, expectedMax] of [
       ['high/medium only', { reasoning: { efforts: [{ id: 'medium' }, { id: 'high' }], defaultEffort: 'high' }, defaultMaxTokens: 100000 }, 4096],
-      ['low/high fallback', { reasoning: { efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' }, defaultMaxTokens: 100000 }, 4096],
+      ['low/high without off switch', { reasoning: { efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' }, defaultMaxTokens: 100000 }, 4096],
       ['always-on / empty efforts', { defaultMaxTokens: 100000 }, 4096],
       ['no metadata', null, undefined],
     ]) {
@@ -1460,6 +1461,7 @@ describe('polish route', () => {
       ['给这个 CLI 加 --dry-run，加完跑一遍示例确认输出对', 'expand'],
       ['改一下这个正则，它漏了带引号的情况：/^[a-z]+$/g', 'standard'],
       ['日志贴这，帮我找找哪一步卡住了：\n[[DSH_PASTE_0]]', 'standard'],
+      ['这个登录接口能不能加个验证码？', 'standard'],
     ]) {
       assert.equal(
         needsClarifyGate(text, { layer, attachments: false, blockCount: text.includes('DSH_PASTE') ? 1 : 0 }),
@@ -1478,6 +1480,45 @@ describe('polish route', () => {
     ]) {
       assert.equal(needsClarifyGate(text, { layer, attachments: false, blockCount: 0 }), true, `must gate on: ${text}`)
     }
+  })
+
+  it('guarantees one deterministic clarification line when the gate is open without duplicating model-written ones', async () => {
+    const model = fakeModel({
+      chunks: [{ type: 'text-delta', index: 0, text: '请帮我排查一下内存占用偏高的问题。' }],
+    })
+    const app = await boot({ model })
+    const { status, body } = await postPolish(app.polishRoute(), { text: '帮我排查一下内存占用偏高的问题' })
+    assert.equal(status, 200)
+    assert.equal(body.text, '请帮我排查一下内存占用偏高的问题。\n开始前请先向我确认缺失的具体信息。')
+    app.teardown()
+
+    const already = fakeModel({
+      chunks: [
+        {
+          type: 'text-delta',
+          index: 0,
+          text: '请帮我排查一下内存占用偏高的问题。开始前请先向我确认要排查哪个服务。',
+        },
+      ],
+    })
+    const app2 = await boot({ model: already })
+    const res2 = await postPolish(app2.polishRoute(), { text: '帮我排查一下内存占用偏高的问题' })
+    assert.equal(res2.status, 200)
+    assert.equal(res2.body.text, '请帮我排查一下内存占用偏高的问题。开始前请先向我确认要排查哪个服务。')
+    app2.teardown()
+
+    assert.equal(ensureClarifyLine('x', '已润色。', { allowClarify: false, lang: 'zh' }), '已润色。')
+    assert.equal(
+      ensureClarifyLine('x', 'Polished.', { allowClarify: true, lang: 'en' }),
+      'Polished. Please confirm the unclear details with me before starting.',
+    )
+    // A confirmation-looking button label inside the body must not suppress the fallback line.
+    const draftWithLabel = '帮我看看这个页面，找到“请确认订单”按钮为什么点不了'
+    const polishedWithLabel = '请帮我看看这个页面，找到“请确认订单”按钮为什么点不了。'
+    assert.equal(
+      ensureClarifyLine(draftWithLabel, polishedWithLabel, { allowClarify: true, lang: 'zh' }),
+      `${polishedWithLabel}\n开始前请先向我确认缺失的具体信息。`,
+    )
   })
 
   it('aligns invariant prompt blocks as a shared KV prefix across layers and trims irrelevant blocks on demand', () => {
@@ -1528,19 +1569,19 @@ describe('polish route', () => {
     const traceA = 'TypeError: Cannot read properties of undefined\n    at foo (src/a.js:10:2)'
     const traceB = 'ReferenceError: x is not defined\n    at bar (src/b.js:99:8)'
 
-    const r1 = await postPolish(app.polishRoute(), { text: `帮我看看这个报错：\n${traceA}` })
+    const r1 = await postPolish(app.polishRoute(), { text: `帮我排查这个报错：\n${traceA}` })
     assert.equal(r1.status, 200)
     assert.equal(r1.body.text, `请帮我看看下面这个报错：\n${traceA}`)
     assert.equal(calls, 1)
 
-    const r2 = await postPolish(app.polishRoute(), { text: `帮我看看这个报错：\n${traceB}` })
+    const r2 = await postPolish(app.polishRoute(), { text: `帮我排查这个报错：\n${traceB}` })
     assert.equal(r2.status, 200)
     assert.equal(r2.body.text, `请帮我看看下面这个报错：\n${traceB}`)
     assert.equal(calls, 1, 'second distinct stack trace with identical prose skeleton must hit cache in 0 LLM calls')
 
     // Different paste kind (code fence vs stack trace) must NOT collide with stack cache entry.
     const codeC = '```js\nconsole.log(42)\n```'
-    const r3 = await postPolish(app.polishRoute(), { text: `帮我看看这个报错：\n${codeC}` })
+    const r3 = await postPolish(app.polishRoute(), { text: `帮我排查这个报错：\n${codeC}` })
     assert.equal(r3.status, 200)
     assert.equal(calls, 2, 'different paste kind keeps its own cache key')
     app.teardown()

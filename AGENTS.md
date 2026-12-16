@@ -52,14 +52,13 @@ before "fixing" any of them:
 - **The result cap and the draft cap are the same number.** `MAX_POLISH_CHARS`
   bounds what the button sends and what the route will hand back, so a polish
   that legitimately expanded is not rejected by a smaller limit hiding behind it.
-- **思考档位 ids belong to the model, never to a list here.** Polish always
+- **思考档位 ids belong to the model, never to a list here.** Polish only
   requests the model's own no-thinking switch (`off` / `none` / `disabled` /
   `disable` / `false` / `0` / `no`, matched case-insensitively against
-  `resolveModelInfo`) when available, otherwise falls back to lightweight
-  efforts (`minimal` / `low` / `xlow` / `fast` / `instant`) if advertised, and
-  leaves the field unset (model default) otherwise; it never forwards the
-  session's thinking effort, so polish stays fast and cannot carry a stale or
-  unsupported effort id into the call.
+  `resolveModelInfo`) when advertised; if the model has no such switch it
+  leaves `reasoningEffort` unset and never sends a lightweight thinking budget
+  (`minimal` / `low` / ...). It never forwards the session's thinking effort,
+  so polish cannot carry a stale or unsupported effort id into the call.
 - **The polish system prompt is the contract.** Every rule the result must obey
   lives in the stacked KV-prefix-aligned blocks, and `polishChatWrapper`,
   `fixPerspectiveInversion`, and `findMissingFactAnchors` are the code-level
