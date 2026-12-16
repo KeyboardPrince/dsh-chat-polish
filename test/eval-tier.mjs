@@ -4,9 +4,18 @@
  * 不开 GUI、不开开发者工具。子命令：
  *
  *   node test/eval-tier.mjs offline                        # 0 网络离线确定性基准
- *   node test/eval-tier.mjs run [--effort-mode=off|default] # 打真模型，落 .scratch/tier-eval/results.jsonl
- *   node test/eval-tier.mjs check                          # 机械判卷，落 .scratch/tier-eval/check-report.md
- *   node test/eval-tier.mjs judge                          # 裁判模型判软指标，落 .scratch/tier-eval/judge.jsonl
+ *   node test/eval-tier.mjs run [flags]                    # 打真模型，落 .scratch/tier-eval/results.jsonl
+ *     --model=<id>           gateway model id (default auto/deepseek-v4.1-flash)
+ *     --effort-mode=model    read reasoning_levels from gateway /v1/models (default;
+ *                            recorded as an approximation, not DSH resolveModelInfo)
+ *                            off|default are synthetic A/B overrides
+ *     --model-info-file=<p>  JSON snapshot to use as resolveModelInfo (takes precedence;
+ *                            e.g. dump DSH resolveModelInfo('magpie', model) to it)
+ *     --corpus=default|blind --reps=3 --concurrency=4 --limit=N --ids=a,b
+ *     --use-cache            send bypassCache:false (default bypasses LRU for timing)
+ *     --out=<path>           write records + <out>.meta.json somewhere other than results.jsonl
+ *   node test/eval-tier.mjs check [--results=path] [--report=path]   # 机械判卷
+ *   node test/eval-tier.mjs judge [--results=path] [--judge-out=path] # 裁判模型判软指标
  *
  * HTTP 层不在本轮测试范围（test/host-selftest.mjs 已钉死），
  * 本床只把假模型换成 profile 自己的网关，其余全是真代码。
@@ -18,13 +27,25 @@ import * as host from '../index.js'
 
 const { apply, polishClassifyPrompt, fastClassifyDraft, polishBlocks } = host
 
-const GATEWAY = 'http://127.0.0.1:3425/v1/chat/completions'
+const GATEWAY_BASE = 'http://127.0.0.1:3425/v1'
+const GATEWAY = `${GATEWAY_BASE}/chat/completions`
 const PROVIDER = 'magpie'
-const MODEL = 'auto/deepseek-v4.1-flash'
+const ARGV = process.argv.slice(3)
+const MODEL = argValue('model', 'auto/deepseek-v4.1-flash')
 const REPEATS = 3
 const CONCURRENCY = 4
 const DIR = fileURLToPath(new URL('../.scratch/tier-eval/', import.meta.url))
 const jobStore = new AsyncLocalStorage()
+
+function argValue(name, fallback = undefined) {
+  const prefix = `--${name}=`
+  const flag = ARGV.find((arg) => arg.startsWith(prefix))
+  return flag === undefined ? fallback : flag.slice(prefix.length)
+}
+
+function hasFlag(name) {
+  return ARGV.includes(`--${name}`)
+}
 
 function parseCorpusFlag(argv) {
   const flag = argv.find((arg) => arg.startsWith('--corpus='))
@@ -56,30 +77,83 @@ const { name: CORPUS_NAME, data: CORPUS } = loadCorpus(process.argv.slice(3))
 
 function parseEffortMode(argv) {
   const flag = argv.find((arg) => arg.startsWith('--effort-mode='))
-  if (!flag) return 'default'
+  if (!flag) return 'model'
   const mode = flag.slice('--effort-mode='.length)
-  if (mode !== 'off' && mode !== 'default') {
-    throw new Error(`invalid --effort-mode: ${mode} (expected off|default)`)
+  if (mode !== 'model' && mode !== 'off' && mode !== 'default') {
+    throw new Error(`invalid --effort-mode: ${mode} (expected model|off|default)`)
   }
   return mode
 }
 
+/**
+ * Ask the gateway what reasoning levels the model actually declares, matching
+ * the shape of the Harness `resolveModelInfo()` result the plugin consumes.
+ * Without this the test bed fabricated "off" (or nothing), so it never
+ * exercised the same reasoningEffort decision production makes for this model.
+ */
+async function loadGatewayModelInfo(model) {
+  const res = await fetch(`${GATEWAY_BASE}/models`, { signal: AbortSignal.timeout(5000) })
+  if (!res.ok) throw new Error(`gateway /models ${res.status}: ${(await res.text()).slice(0, 200)}`)
+  const data = await res.json()
+  const entry = (data.data ?? []).find((item) => item?.id === model)
+  if (!entry) throw new Error(`gateway /models does not list ${model}; pass --effort-mode=default for a synthetic baseline`)
+  const levels = Array.isArray(entry.reasoning_levels)
+    ? entry.reasoning_levels
+    : (entry.supported_reasoning_levels ?? []).map((item) => item?.effort).filter((id) => typeof id === 'string')
+  // Gateway-level approximation only: record it as such. It intentionally does
+  // not invent defaultEffort/defaultMaxTokens the way an earlier draft did;
+  // DSH's profile-backed resolveModelInfo is the production source of truth.
+  const info = {}
+  if (levels.length > 0) info.reasoning = { efforts: levels.map((id) => ({ id })) }
+  return info
+}
+
+let runModelInfo = { defaultMaxTokens: 100000 }
+let modelInfoSource = 'synthetic:default'
+const EFFORT_MODE = parseEffortMode(ARGV)
+const MODEL_INFO_FILE = argValue('model-info-file')
+
 /** 真模型的 llm 面：流式调用 OpenAI 兼容网关，采集首字延迟、思考字符与缓存命中。 */
-function realModel(effortMode = 'default') {
+function realModel() {
   return {
     llm: {
       async *stream(options) {
         const callT0 = Date.now()
         const isClassify = options.system === polishClassifyPrompt()
+        const sys = String(options.system ?? '')
         const telemetry = jobStore.getStore()
+        const attempt = {
+          kind: isClassify ? 'classify' : 'polish',
+          effort: options.reasoningEffort ?? null,
+          maxTokens: options.maxTokens ?? null,
+          ms: 0,
+          headersMs: 0,
+          firstChunkMs: 0,
+          firstReasoningMs: 0,
+          firstTextMs: 0,
+          promptTokens: 0,
+          cachedTokens: 0,
+          completionTokens: 0,
+          reasoningTokens: 0,
+          outputChars: 0,
+          reasoningChars: 0,
+          chunks: 0,
+          finishReason: null,
+          responseMode: null,
+        }
         if (telemetry) {
           telemetry.llmCalls += 1
+          if (telemetry.attempts.length === 0) {
+            telemetry.reasoningEffortRequested = attempt.effort
+            telemetry.maxTokensRequested = attempt.maxTokens
+          }
+          telemetry.systemChars = sys.length
           if (isClassify) {
-            telemetry.fastPath = false
-            telemetry.layerSource = 'llm'
+            telemetry.hasClassify = true
           } else {
-            const sys = String(options.system ?? '')
-            telemetry.clarifyGated = !sys.includes('confirm whatever is unclear')
+            if (sys.includes('Single-pass layer selection')) telemetry.hasAutoRoute = true
+            else telemetry.hasLayerSpecific = true
+            telemetry.clarifyGated = sys.includes('Missing core intent')
           }
         }
         const messages = []
@@ -95,12 +169,38 @@ function realModel(effortMode = 'default') {
         for (const m of options.messages ?? []) {
           messages.push({ role: m.role ?? 'user', content: textOf(m.content) })
         }
+        if (telemetry) telemetry.userChars = messages.filter((m) => m.role !== 'system').reduce((sum, m) => sum + m.content.length, 0)
         let firstTokenRecorded = false
+        let firstReasoningRecorded = false
         const recordFirstToken = () => {
           if (firstTokenRecorded) return
           firstTokenRecorded = true
-          if (telemetry && !isClassify && telemetry.ttftMs === 0) {
-            telemetry.ttftMs = Date.now() - callT0
+          const now = Date.now() - callT0
+          if (attempt.firstTextMs === 0) attempt.firstTextMs = now
+          if (telemetry && !isClassify && telemetry.ttftMs === 0) telemetry.ttftMs = now
+        }
+        const recordFirstReasoning = () => {
+          if (firstReasoningRecorded) return
+          firstReasoningRecorded = true
+          const now = Date.now() - callT0
+          if (attempt.firstReasoningMs === 0) attempt.firstReasoningMs = now
+          if (telemetry && !isClassify && telemetry.firstReasoningMs === 0) telemetry.firstReasoningMs = now
+        }
+        const addUsage = (usage) => {
+          if (!usage) return
+          const prompt = usage.prompt_tokens ?? 0
+          const cached = usage.prompt_tokens_details?.cached_tokens ?? 0
+          const completion = usage.completion_tokens ?? 0
+          const reasoning = usage.completion_tokens_details?.reasoning_tokens ?? 0
+          attempt.promptTokens += prompt
+          attempt.cachedTokens += cached
+          attempt.completionTokens += completion
+          attempt.reasoningTokens += reasoning
+          if (telemetry) {
+            telemetry.promptTokens += prompt
+            telemetry.cachedTokens += cached
+            telemetry.completionTokens += completion
+            telemetry.reasoningTokens += reasoning
           }
         }
         try {
@@ -120,13 +220,17 @@ function realModel(effortMode = 'default') {
           })
           if (!res.ok) throw new Error(`gateway ${res.status}: ${(await res.text()).slice(0, 300)}`)
           const contentType = res.headers.get('content-type') ?? ''
-          if (contentType.includes('text/event-stream') && res.body) {
+          attempt.headersMs = Date.now() - callT0
+          const isSse = contentType.includes('text/event-stream') && Boolean(res.body)
+          attempt.responseMode = isSse ? 'sse' : 'json'
+          if (isSse) {
             const reader = res.body.getReader()
             const decoder = new TextDecoder()
             let buf = ''
             while (true) {
               const { value, done } = await reader.read()
               if (done) break
+              if (attempt.firstChunkMs === 0) attempt.firstChunkMs = Date.now() - callT0
               buf += decoder.decode(value, { stream: true })
               const lines = buf.split(/\r?\n/)
               buf = lines.pop() ?? ''
@@ -141,59 +245,72 @@ function realModel(effortMode = 'default') {
                 } catch {
                   continue
                 }
-                if (telemetry && chunk.usage) {
-                  telemetry.promptTokens += chunk.usage.prompt_tokens ?? 0
-                  telemetry.cachedTokens += chunk.usage.prompt_tokens_details?.cached_tokens ?? 0
+                attempt.chunks += 1
+                addUsage(chunk.usage)
+                const choice = chunk.choices?.[0]
+                if (choice?.finish_reason) {
+                  attempt.finishReason = choice.finish_reason
+                  if (telemetry) telemetry.finishReason = choice.finish_reason
                 }
-                const delta = chunk.choices?.[0]?.delta
+                const delta = choice?.delta
                 const reasoningPiece = delta?.reasoning_content ?? delta?.reasoning ?? ''
                 if (typeof reasoningPiece === 'string' && reasoningPiece.length > 0) {
+                  recordFirstReasoning()
+                  attempt.reasoningChars += reasoningPiece.length
                   if (telemetry) telemetry.reasoningChars += reasoningPiece.length
                   yield { type: 'reasoning-delta', index: 0, text: reasoningPiece }
                 }
                 const textPiece = delta?.content ?? ''
                 if (typeof textPiece === 'string' && textPiece.length > 0) {
                   recordFirstToken()
-                  if (telemetry && !isClassify) telemetry.outputChars += textPiece.length
+                  if (!isClassify) {
+                    attempt.outputChars += textPiece.length
+                    if (telemetry) telemetry.outputChars += textPiece.length
+                  }
                   yield { type: 'text-delta', index: 0, text: textPiece }
                 }
               }
             }
           } else {
             const data = await res.json()
-            if (telemetry && data.usage) {
-              telemetry.promptTokens += data.usage.prompt_tokens ?? 0
-              telemetry.cachedTokens += data.usage.prompt_tokens_details?.cached_tokens ?? 0
+            attempt.firstChunkMs = Date.now() - callT0
+            addUsage(data.usage)
+            if (data.choices?.[0]?.finish_reason) {
+              attempt.finishReason = data.choices[0].finish_reason
+              if (telemetry) telemetry.finishReason = data.choices[0].finish_reason
             }
             const msg = data.choices?.[0]?.message
             const reasoning = msg?.reasoning_content ?? msg?.reasoning ?? ''
             if (typeof reasoning === 'string' && reasoning.length > 0) {
+              recordFirstReasoning()
+              attempt.reasoningChars += reasoning.length
               if (telemetry) telemetry.reasoningChars += reasoning.length
               yield { type: 'reasoning-delta', index: 0, text: reasoning }
             }
             const content = msg?.content ?? ''
             if (content.length > 0) {
               recordFirstToken()
-              if (telemetry && !isClassify) telemetry.outputChars += content.length
+              if (!isClassify) {
+                attempt.outputChars += content.length
+                if (telemetry) telemetry.outputChars += content.length
+              }
             }
             yield { type: 'text-delta', index: 0, text: content }
           }
         } finally {
           const callMs = Date.now() - callT0
+          attempt.ms = callMs
           if (telemetry) {
+            telemetry.attempts.push(attempt)
+            telemetry.modelMs += callMs
+            telemetry.callMs = callMs
             if (isClassify) telemetry.step1Ms += callMs
             else telemetry.step2Ms += callMs
           }
         }
       },
       async resolveModelInfo() {
-        if (effortMode === 'off') {
-          return {
-            reasoning: { efforts: [{ id: 'off' }], defaultEffort: 'off' },
-            defaultMaxTokens: 100000,
-          }
-        }
-        return { defaultMaxTokens: 100000 }
+        return runModelInfo
       },
       listProviders() {
         return [{ id: PROVIDER, name: 'Magpie' }]
@@ -207,9 +324,9 @@ function realModel(effortMode = 'default') {
 }
 
 /** 真 index.js、真路由处理器；只有 llm 是真网关。 */
-async function boot(effortMode = 'default', routingMode = 'single-pass') {
+async function boot(routingMode = 'single-pass') {
   const routes = []
-  const model = realModel(effortMode)
+  const model = realModel()
   const ctx = {
     effect(factory) {
       const dispose = factory()
@@ -232,93 +349,235 @@ function postPolish(route, payload) {
   )
 }
 
-const readLines = (name) =>
-  readFileSync(DIR + name, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+const readLines = (filePath) =>
+  readFileSync(filePath, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+
+/** Whether the draft is nothing but extracted pasted blocks (no prose to polish). */
+function isPasteOnlyDraft(text) {
+  const { text: masked, blocks } = host.extractPastedBlocks(text)
+  if (blocks.length === 0) return false
+  let stripped = masked
+  for (const block of blocks) stripped = stripped.split(block.token).join('')
+  return stripped.trim() === ''
+}
+
+function resolvePath(telemetry, ok, pasteOnly) {
+  if (telemetry.llmCalls === 0) return ok ? (pasteOnly ? 'paste-only' : 'cache-hit') : 'error'
+  if (telemetry.hasClassify) return 'two-step'
+  if (telemetry.hasAutoRoute) return 'single-pass'
+  if (telemetry.hasLayerSpecific) return 'fast-route'
+  return 'unknown'
+}
 
 async function run() {
-  const args = process.argv.slice(3)
-  const effortMode = parseEffortMode(args)
-  const routingMode = parseRoutingFlag(args)
-  writeFileSync(DIR + 'results.jsonl', '')
-  const polish = await boot(effortMode, routingMode)
+  const routingMode = parseRoutingFlag(ARGV)
+  const reps = Number(argValue('reps', REPEATS))
+  const concurrency = Number(argValue('concurrency', CONCURRENCY))
+  const limitRaw = argValue('limit')
+  const limit = limitRaw === undefined ? Infinity : Number(limitRaw)
+  const ids = argValue('ids') === undefined
+    ? null
+    : new Set(String(argValue('ids')).split(',').map((id) => id.trim()).filter(Boolean))
+  const useCache = hasFlag('use-cache')
+  const outPath = argValue('out', DIR + 'results.jsonl')
+  if (!Number.isInteger(reps) || reps < 1) throw new Error(`invalid --reps: ${reps}`)
+  if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error(`invalid --concurrency: ${concurrency}`)
+  if (!(limit === Infinity || (Number.isInteger(limit) && limit >= 0))) throw new Error(`invalid --limit: ${limitRaw}`)
+
+  if (MODEL_INFO_FILE !== undefined) {
+    runModelInfo = JSON.parse(readFileSync(MODEL_INFO_FILE, 'utf8'))
+    modelInfoSource = `file:${MODEL_INFO_FILE}`
+  } else if (EFFORT_MODE === 'model') {
+    runModelInfo = await loadGatewayModelInfo(MODEL)
+    modelInfoSource = 'gateway /v1/models reasoning_levels (approximation; not DSH resolveModelInfo)'
+  } else if (EFFORT_MODE === 'off') {
+    runModelInfo = {
+      reasoning: { efforts: [{ id: 'off' }, { id: 'high' }], defaultEffort: 'high' },
+      defaultMaxTokens: 100000,
+    }
+    modelInfoSource = 'synthetic:off'
+  } else {
+    runModelInfo = { defaultMaxTokens: 100000 }
+    modelInfoSource = 'synthetic:default'
+  }
+
+  let drafts = CORPUS.drafts
+  if (ids !== null) {
+    const known = new Set(drafts.map((d) => d.id))
+    const missing = [...ids].filter((id) => !known.has(id))
+    if (missing.length > 0) throw new Error(`unknown draft id(s): ${missing.join(', ')}`)
+    drafts = drafts.filter((d) => ids.has(d.id))
+  }
+  drafts = drafts.slice(0, limit)
+  if (drafts.length === 0) throw new Error('no drafts selected')
+
+  const runMeta = {
+    schemaVersion: 2,
+    timestamp: new Date().toISOString(),
+    model: MODEL,
+    effortMode: EFFORT_MODE,
+    modelInfoSource,
+    modelInfo: runModelInfo,
+    routingMode,
+    corpus: CORPUS_NAME,
+    reps,
+    concurrency,
+    limit: limit === Infinity ? null : limit,
+    ids: ids === null ? null : [...ids],
+    useCache,
+  }
+  writeFileSync(outPath, '')
+  writeFileSync(`${outPath}.meta.json`, JSON.stringify(runMeta, null, 2))
+  const polish = await boot(routingMode)
+  console.log(`model=${MODEL} effortMode=${EFFORT_MODE} source=${modelInfoSource} info=${JSON.stringify(runModelInfo)} useCache=${useCache} drafts=${drafts.length}`)
+
   const jobs = []
-  for (const d of CORPUS.drafts) for (let rep = 1; rep <= REPEATS; rep++) jobs.push({ d, rep })
+  for (const d of drafts) {
+    const pasteOnly = isPasteOnlyDraft(d.text)
+    for (let rep = 1; rep <= reps; rep++) jobs.push({ d, rep, pasteOnly })
+  }
   let done = 0
   const allRecords = []
-  async function one({ d, rep }) {
+  async function one({ d, rep, pasteOnly }) {
     const telemetry = {
       llmCalls: 0,
       ttftMs: 0,
+      firstReasoningMs: 0,
       step1Ms: 0,
       step2Ms: 0,
+      modelMs: 0,
+      callMs: 0,
       reasoningChars: 0,
       outputChars: 0,
-      fastPath: true,
-      layerSource: 'fast',
-      clarifyGated: false,
       promptTokens: 0,
       cachedTokens: 0,
+      completionTokens: 0,
+      reasoningTokens: 0,
+      reasoningEffortRequested: null,
+      maxTokensRequested: null,
+      finishReason: null,
+      fastPath: false,
+      layerSource: null,
+      clarifyGated: false,
+      systemChars: 0,
+      userChars: 0,
+      hasClassify: false,
+      hasAutoRoute: false,
+      hasLayerSpecific: false,
+      attempts: [],
     }
     await jobStore.run(telemetry, async () => {
       const t0 = Date.now()
       let record
-      try {
-        const res = await postPolish(polish, {
-          text: d.text,
-          selection: { provider: PROVIDER, model: MODEL },
-          bypassCache: true,
-        })
-        const body = await res.json()
-        const ms = Date.now() - t0
-        if (body.ok && telemetry.llmCalls === 0) telemetry.layerSource = 'paste-only'
-        record = body.ok
-          ? { id: d.id, cat: d.cat, expect: d.expect, rep, status: 'ok', text: body.text, ms, ...telemetry }
-          : { id: d.id, cat: d.cat, expect: d.expect, rep, status: 'error', code: body.code, message: body.message, ms, ...telemetry }
-      } catch (error) {
-        record = {
+      const buildBase = (ms, ok, extra) => {
+        const layerSource = resolvePath(telemetry, ok, pasteOnly)
+        telemetry.layerSource = layerSource
+        telemetry.fastPath = layerSource === 'fast-route'
+        return {
           id: d.id,
           cat: d.cat,
           expect: d.expect,
           rep,
+          ms,
+          schemaVersion: 2,
+          corpus: CORPUS_NAME,
+          routingMode,
+          model: MODEL,
+          effortMode: EFFORT_MODE,
+          modelInfoSource,
+          pasteOnly,
+          nonModelResidualMs: ms - telemetry.modelMs,
+          ...telemetry,
+          ...extra,
+        }
+      }
+      try {
+        const res = await postPolish(polish, {
+          text: d.text,
+          selection: { provider: PROVIDER, model: MODEL },
+          bypassCache: !useCache,
+        })
+        const body = await res.json()
+        const ms = Date.now() - t0
+        record = body.ok
+          ? { ...buildBase(ms, true, {}), status: 'ok', text: body.text }
+          : { ...buildBase(ms, false, {}), status: 'error', code: body.code, message: body.message }
+      } catch (error) {
+        record = {
+          ...buildBase(Date.now() - t0, false, {}),
           status: 'crash',
           message: String(error?.message ?? error),
-          ms: Date.now() - t0,
-          ...telemetry,
         }
       }
       allRecords.push(record)
-      appendFileSync(DIR + 'results.jsonl', JSON.stringify(record) + '\n')
+      appendFileSync(outPath, JSON.stringify(record) + '\n')
       done += 1
-      process.stdout.write(`[${done}/${jobs.length}] ${d.id}#${rep} ${record.status}${record.code ? ':' + record.code : ''}\n`)
+      if (done <= 3 || done % 10 === 0) {
+        process.stdout.write(`[${done}/${jobs.length}] ${d.id}#${rep} ${record.status}${record.code ? ':' + record.code : ''}\n`)
+      }
     })
   }
   const queue = [...jobs]
   await Promise.all(
-    Array.from({ length: CONCURRENCY }, async () => {
+    Array.from({ length: concurrency }, async () => {
       while (queue.length) await one(queue.shift())
     }),
   )
   const times = allRecords.map((r) => r.ms).sort((a, b) => a - b)
-  const pct = (p) => times[Math.min(times.length - 1, Math.floor((times.length - 1) * p))] ?? 0
+  const pctOf = (arr, p) => arr[Math.min(arr.length - 1, Math.floor((arr.length - 1) * p))] ?? 0
   const avg = (arr) => (arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0)
+  const avgOf = (key, source = allRecords) => avg(source.map((r) => r[key] ?? 0))
+  const ok = allRecords.filter((r) => r.status === 'ok')
+  const attempted = allRecords.filter((r) => r.llmCalls > 0)
+  const failedAttempts = attempted.filter((r) => r.status !== 'ok')
+  const modelCalls = ok.filter((r) => r.llmCalls > 0)
   const timeouts = allRecords.filter((r) => r.code === 'timeout').length
-  const fastPaths = allRecords.filter((r) => r.status === 'ok' && r.fastPath).length
+  const zeroCall = allRecords.filter((r) => r.llmCalls === 0)
+  const modelTimes = modelCalls.map((r) => r.ms).sort((a, b) => a - b)
+  const attemptedTimes = attempted.map((r) => r.ms).sort((a, b) => a - b)
+  const paths = {}
+  for (const r of allRecords) paths[r.layerSource ?? 'unknown'] = (paths[r.layerSource ?? 'unknown'] ?? 0) + 1
   const avgCalls = allRecords.length
     ? (allRecords.reduce((a, r) => a + r.llmCalls, 0) / allRecords.length).toFixed(2)
     : '0.00'
-  console.log(`done: ${jobs.length} calls -> .scratch/tier-eval/results.jsonl`)
+  const attempts = modelCalls.flatMap((r) => r.attempts ?? [])
+  const efforts = [...new Set(attempts.map((a) => String(a.effort)))]
+  console.log(`done: ${jobs.length} records -> ${outPath}`)
   console.log(
-    `summary: p50=${pct(0.5)}ms avg=${avg(times)}ms p95=${pct(0.95)}ms timeout=${((timeouts / Math.max(1, allRecords.length)) * 100).toFixed(1)}% avgCalls=${avgCalls} fastPath=${((fastPaths / Math.max(1, allRecords.length)) * 100).toFixed(1)}%`,
+    `summary: ok=${ok.length}/${allRecords.length} p50=${pctOf(times, 0.5)}ms avg=${avg(times)}ms p95=${pctOf(times, 0.95)}ms timeout=${((timeouts / Math.max(1, allRecords.length)) * 100).toFixed(1)}% avgCalls=${avgCalls} zeroCall=${zeroCall.length} ok=${zeroCall.filter((r) => r.status === 'ok').length} (pasteOnly=${zeroCall.filter((r) => r.layerSource === 'paste-only').length} cacheHit=${zeroCall.filter((r) => r.layerSource === 'cache-hit').length}) paths=${JSON.stringify(paths)}`,
   )
+  console.log(
+    `modelAttempts: n=${attempted.length} failed=${failedAttempts.length} p50=${pctOf(attemptedTimes, 0.5)}ms p95=${pctOf(attemptedTimes, 0.95)}ms | okCalls n=${modelCalls.length} p50=${pctOf(modelTimes, 0.5)}ms avg=${avg(modelTimes)}ms p95=${pctOf(modelTimes, 0.95)}ms firstTextAvg=${avgOf('ttftMs', modelCalls)}ms modelMsAvg=${avgOf('modelMs', modelCalls)}ms nonModelResidualAvg=${avgOf('nonModelResidualMs', modelCalls)}ms firstReasoningAvg=${avgOf('firstReasoningMs', modelCalls)}ms`,
+  )
+  console.log(
+    `tokens: promptAvg=${avgOf('promptTokens', modelCalls)} cachedAvg=${avgOf('cachedTokens', modelCalls)} completionAvg=${avgOf('completionTokens', modelCalls)} reasoningAvg=${avgOf('reasoningTokens', modelCalls)} effortSent=[${efforts.join(',')}]`,
+  )
+}
+function loadCorpusByName(name) {
+  const filename = name === 'blind' ? 'blind-drafts.json' : 'drafts.json'
+  return JSON.parse(readFileSync(DIR + filename, 'utf8')).drafts
 }
 
 function check() {
-  const results = readLines('results.jsonl')
-  const byId = new Map(CORPUS.drafts.map((d) => [d.id, d]))
+  const resultsPath = argValue('results', DIR + 'results.jsonl')
+  const reportPath = argValue('report', DIR + 'check-report.md')
+  const results = readLines(resultsPath)
+  if (results.length === 0) throw new Error(`empty results file: ${resultsPath}`)
+  const corpusName = results[0]?.corpus ?? CORPUS_NAME
+  const byId = new Map(loadCorpusByName(corpusName).map((d) => [d.id, d]))
   const flags = []
-  const s = { total: results.length, ok: 0, error: 0, tierName: 0, pasteBroken: 0, factLost: 0, ellipsis: 0, clarifyMiss: 0, clarifyExtra: 0, shortOut: 0 }
+  const s = { total: results.length, ok: 0, error: 0, cacheHitSkipped: 0, tierName: 0, pasteBroken: 0, factLost: 0, ellipsis: 0, clarifyMiss: 0, clarifyExtra: 0, shortOut: 0 }
   for (const r of results) {
+    if (r.layerSource === 'cache-hit') {
+      s.cacheHitSkipped++
+      continue
+    }
     const d = byId.get(r.id)
+    if (!d) {
+      s.error++
+      flags.push({ id: r.id, rep: r.rep, why: `未知草稿 id（corpus=${corpusName}）` })
+      continue
+    }
     if (r.status !== 'ok') {
       s.error++
       flags.push({ id: r.id, rep: r.rep, why: `路由 ${r.status} ${r.code ?? r.message ?? ''}` })
@@ -327,7 +586,7 @@ function check() {
     s.ok++
     const text = r.text ?? ''
     const bad = []
-    if (/保守|标准|扩写|CONSERVATIVE|STANDARD|EXPAND|档位/i.test(text)) { s.tierName++; bad.push('档位名泄漏') }
+    if (/保守档|标准档|扩写档|档位名|^\s*(?:\[\s*[CSE]\s*\]|\*{0,2}(?:CONSERVATIVE|STANDARD|EXPAND)\*{0,2}\s*[:：])/im.test(text)) { s.tierName++; bad.push('档位名泄漏') }
     for (const p of d.pasted ?? []) {
       if (!text.includes(p)) { s.pasteBroken++; bad.push('粘贴块被改') }
     }
@@ -336,14 +595,14 @@ function check() {
     }
     if (/…|\.\.\./.test(text) && !/…|\.\.\./.test(d.text)) { s.ellipsis++; bad.push('省略号占位') }
     if (text.length < d.text.length * 0.6) { s.shortOut++; bad.push('输出异常短') }
-    const lastLine = (text.trim().split('\n').pop() ?? '').trim()
-    const hasClarify = /先(确认|问|对齐)|动手前|开始前|确认.{0,16}(再|后)(开始|动手|执行)|before (you )?(start|starting)|clarify/i.test(lastLine)
+    const tail = text.trim().split('\n').map((line) => line.trim()).filter(Boolean).slice(-4).join('\n')
+    const hasClarify = /先(确认|问|对齐)|动手前|开始前|确认.{0,16}(再|后)(开始|动手|执行)|before (you )?(start|starting)|clarify/i.test(tail)
     if (d.clarify === true && !hasClarify) { s.clarifyMiss++; bad.push('缺澄清行') }
     if (d.clarify === false && hasClarify) { s.clarifyExtra++; bad.push('多出澄清行') }
     if (bad.length) flags.push({ id: r.id, rep: r.rep, why: bad.join('；'), out: text.slice(0, 160) })
   }
   const lines = [
-    '# 机械判卷', '', `总调用 ${s.total}，路由成功 ${s.ok}，失败 ${s.error}`, '',
+    '# 机械判卷', '', `输入 ${resultsPath}（corpus=${corpusName}）`, `总调用 ${s.total}，路由成功 ${s.ok}，失败 ${s.error}，缓存命中跳过 ${s.cacheHitSkipped}`, '',
     '| 指标 | 命中 |', '|---|---|',
     `| 档位名泄漏 | ${s.tierName} |`,
     `| 粘贴块被改 | ${s.pasteBroken} |`,
@@ -354,8 +613,8 @@ function check() {
     `| 输出异常短 | ${s.shortOut} |`, '', '## 待复核', '',
   ]
   for (const f of flags) lines.push(`- ${f.id}#${f.rep}：${f.why}${f.out ? `｜${f.out.replace(/\n/g, ' ')}` : ''}`)
-  writeFileSync(DIR + 'check-report.md', lines.join('\n') + '\n')
-  console.log(`check: ${flags.length} flagged -> .scratch/tier-eval/check-report.md`)
+  writeFileSync(reportPath, lines.join('\n') + '\n')
+  console.log(`check: ${flags.length} flagged -> ${reportPath}`)
 }
 
 const TIER_RULES = {
@@ -365,13 +624,23 @@ const TIER_RULES = {
 }
 
 async function judge() {
-  writeFileSync(DIR + 'judge.jsonl', '')
-  const results = readLines('results.jsonl').filter((r) => r.status === 'ok')
-  const byId = new Map(CORPUS.drafts.map((d) => [d.id, d]))
+  const resultsPath = argValue('results', DIR + 'results.jsonl')
+  const judgePath = argValue('judge-out', DIR + 'judge.jsonl')
+  const all = readLines(resultsPath)
+  if (all.length === 0) throw new Error(`empty results file: ${resultsPath}`)
+  const corpusName = all[0]?.corpus ?? CORPUS_NAME
+  const byId = new Map(loadCorpusByName(corpusName).map((d) => [d.id, d]))
+  writeFileSync(judgePath, '')
+  const results = all.filter((r) => r.status === 'ok' && r.layerSource !== 'cache-hit')
   let done = 0
   const queue = [...results]
   async function one(r) {
     const d = byId.get(r.id)
+    if (!d) {
+      appendFileSync(judgePath, JSON.stringify({ id: r.id, rep: r.rep, judgeError: `unknown draft id for corpus ${corpusName}` }) + '\n')
+      done += 1
+      return
+    }
     const prompt = [
       '你是改写质检员。给你一条用户草稿和润色结果，按预期档位的标准判定。只输出一个 JSON 对象，不要任何其他文字。',
       '',
@@ -396,24 +665,28 @@ async function judge() {
           max_tokens: 4096,
           temperature: 0,
         }),
+        signal: AbortSignal.timeout(120000),
       })
+      if (!res.ok) throw new Error(`judge gateway ${res.status}: ${(await res.text()).slice(0, 200)}`)
       const data = await res.json()
       const raw = data.choices?.[0]?.message?.content ?? ''
       if (!raw.trim()) throw new Error('judge returned empty content')
       const verdict = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1))
-      appendFileSync(DIR + 'judge.jsonl', JSON.stringify({ id: r.id, rep: r.rep, expect: d.expect, ...verdict }) + '\n')
+      appendFileSync(judgePath, JSON.stringify({ id: r.id, rep: r.rep, expect: d.expect, ...verdict }) + '\n')
     } catch (error) {
-      appendFileSync(DIR + 'judge.jsonl', JSON.stringify({ id: r.id, rep: r.rep, expect: d.expect, judgeError: String(error?.message ?? error) }) + '\n')
+      appendFileSync(judgePath, JSON.stringify({ id: r.id, rep: r.rep, expect: d.expect, judgeError: String(error?.message ?? error) }) + '\n')
     }
     done += 1
     process.stdout.write(`[judge ${done}/${results.length}] ${r.id}#${r.rep}\n`)
   }
+  const judgeConcurrency = Number(argValue('concurrency', CONCURRENCY))
+  if (!Number.isInteger(judgeConcurrency) || judgeConcurrency < 1) throw new Error(`invalid --concurrency: ${judgeConcurrency}`)
   await Promise.all(
-    Array.from({ length: CONCURRENCY }, async () => {
+    Array.from({ length: judgeConcurrency }, async () => {
       while (queue.length) await one(queue.shift())
     }),
   )
-  console.log(`done: ${results.length} verdicts -> .scratch/tier-eval/judge.jsonl`)
+  console.log(`done: ${results.length} verdicts -> ${judgePath}`)
 }
 
 function offline() {
