@@ -1041,6 +1041,19 @@ async function runCall(llmCtx, options, signal = null, timeoutMs = EDIT_TIMEOUT_
         }
       } else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string') {
         reasoning += chunk.text
+      } else if (chunk?.type === 'finish' && chunk.reason && typeof chunk.reason === 'object') {
+        if (chunk.reason.kind === 'error') {
+          const failure = chunk.reason.failure && typeof chunk.reason.failure === 'object' ? chunk.reason.failure : null
+          const msg =
+            typeof failure?.message === 'string' && failure.message.trim() !== ''
+              ? failure.message.trim()
+              : 'the model call failed'
+          throw failed(msg, 'unavailable')
+        }
+        if (chunk.reason.kind === 'aborted' && !stoppedEarly) {
+          if (signal?.aborted) throw failed('the client disconnected', 'unavailable')
+          throw failed('the polish timed out', 'timeout')
+        }
       }
     }
   } catch (error) {
