@@ -14,7 +14,7 @@ No menu and no settings by default — one click routes clear drafts in under a 
 
 ## Install
 
-Requires DeepSeek Harness `>=0.2.1-rc.2 <0.4.0-0` (declared in `package.json#engines.dsh`, loaded on `0.3.0-rc.3`) and Node.js 18+. Choose any of the three methods below.
+Requires DeepSeek Harness `>=0.2.1-rc.2 <0.5.0-0` (declared in `package.json#engines.dsh`, verified on `0.3.0-rc.3` / `0.4.0-rc.1`) and Node.js 18+. Choose any of the three methods below.
 
 ### Option 1: npm package (recommended)
 
@@ -80,7 +80,7 @@ Type any text in the chat composer: a sparkle polish icon appears next to the mo
 
 ## Compatibility
 
-`engines.dsh` in `package.json` (`>=0.2.1-rc.2 <0.4.0-0`) is the only compatibility declaration, and the Harness reads it directly. Once `engines.dsh` is declared, DSH `peerDependencies` are ignored for compatibility, so do not add a second copy of the rule.
+`engines.dsh` in `package.json` (`>=0.2.1-rc.2 <0.5.0-0`) is the only compatibility declaration, and the Harness reads it directly. Once `engines.dsh` is declared, DSH `peerDependencies` are ignored for compatibility, so do not add a second copy of the rule.
 
 This plugin registers **no `systemPrompt` section**, imports no `@deepseek-ai/*` package, and hard-depends on **`connection`** alone — that is what makes it independently installable and removable.
 
@@ -98,6 +98,18 @@ The Host suite drives the real `index.js` against a stub cordis context and asse
 Coding conventions live in [AGENTS.md](AGENTS.md) and project terms in [GLOSSARY.md](GLOSSARY.md).
 
 ## Changelog
+
+### 0.1.5
+
+- Rich-draft partial polishing & quote context: read `[Quote]` / `[Ref]` atoms via `readRichDraft` to polish only the user text span in place while preserving quotes, separators, Undo, and `bypassCache`; pass code-point-truncated read-only quote excerpts via `richContext.quotes` with strict Host validation, `POLISH_MISSING_INFO` suppression, cache isolation, and invariant KV-prefix preservation.
+- Write safety & lifecycle (DSH 0.4 compatibility): separate `insertText` refusal from missing legacy API (refusals never fall back to `setDraft`), add start `draftRev` CAS, undo return-value check, keyboard focus restoration, `onMouseDown` focus preservation, `phase` guards, `useAccess('session/prompt')` visibility guard, and rich-block preflight check.
+- Truncation & budget guards: `runCall` captures `finishReason` / `usage` and maps `TIMEOUT` to 504; shared `extraBudget` caps Step 2 extra calls to ≤ 1 (`conservative` floor raised to 512 / 3.0x); truncated outputs never land or enter cache; `temperature: 0.2` is sent only when thinking is explicitly turned off.
+- Hardening: single-line `[C]`/`[S]`/`[E]` stripping with original-draft guard, SWR `cacheEpoch` isolation, deterministic `<draft_n>` boundary tags, `validateCandidate` pre-gate with inline placeholder repair, numeric anchor boundary matching, `O(N)` JSON state machine, Windows path and ISO date/time anchors, DSH 0.4 catalog event invalidation, 5500ms error notice TTL, and `./icon` package export.
+
+### 0.1.4
+
+- Compatibility: expanded `engines.dsh` to `>=0.2.1-rc.2 <0.5.0-0` (support DSH `0.4.0-rc.1`).
+- Stream finish error handling: handle `error` and `aborted` `finish` chunks in `runCall`.
 
 ### 0.1.3
 

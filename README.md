@@ -14,7 +14,7 @@ DeepSeek Harness 插件：**在聊天输入框里加一个星形润色按钮**�
 
 ## 安装
 
-需要 DeepSeek Harness `>=0.2.1-rc.2 <0.4.0-0`（在 `package.json#engines.dsh` 中声明，已在 `0.3.0-rc.3` 上确认可加载）、Node.js 18+。三种装法任选。
+需要 DeepSeek Harness `>=0.2.1-rc.2 <0.5.0-0`（在 `package.json#engines.dsh` 中声明，已在 `0.3.0-rc.3` / `0.4.0-rc.1` 上确认可加载）、Node.js 18+。三种装法任选。
 
 ### 方式一：npm 包名（推荐）
 
@@ -80,7 +80,7 @@ dsh plugin --profile <你的 profile 名> add ./dsh-chat-polish
 
 ## 兼容性
 
-`package.json` 里的 `engines.dsh`（`>=0.2.1-rc.2 <0.4.0-0`）是唯一的兼容性声明，Harness 直接读取它。声明之后再写 DSH `peerDependencies` 会被忽略，请勿重复添加。
+`package.json` 里的 `engines.dsh`（`>=0.2.1-rc.2 <0.5.0-0`）是唯一的兼容性声明，Harness 直接读取它。声明之后再写 DSH `peerDependencies` 会被忽略，请勿重复添加。
 
 本插件**不注册任何 `systemPrompt` 段**，不依赖任何 `@deepseek-ai/*` 包，也只硬依赖 `connection` 一个服务——这是它能独立装卸的原因。
 
@@ -98,6 +98,18 @@ Host 测试拿真 `index.js` 跑在最小 stub cordis 上下文上，验证其�
 改动约定看 [AGENTS.md](AGENTS.md)，术语看 [GLOSSARY.md](GLOSSARY.md)。
 
 ## 更新日志
+
+### 0.1.5
+
+- 含引用/引用块草稿局部润色：通过 `readRichDraft` 识别输入草稿中的 `[Quote]` / `[Ref]` 原子块，支持原地仅润色用户文本并保留引用块与分隔符（含撤销与 `bypassCache`）；将只读引用摘录按码点安全清洗截断后通过 `richContext.quotes` 传给模型，Host 侧严格校验、`POLISH_MISSING_INFO` 抑制、独立缓存隔离且保持系统提示 KV 前缀不变。
+- 写入安全与生命周期（DSH 0.4 兼容）：区分 `insertText` 拒绝与老版 API 缺失（拒绝时不再退回 `setDraft` 销毁引用 chip/quote），补齐起始 `draftRev` CAS、撤销返回值校验、键盘焦点归位、`onMouseDown` 保焦点、`phase` 冻结态/命令态守卫、`useAccess('session/prompt')` 隐藏守卫与含多段引用预检拦截。
+- 截断与预算保护：`runCall` 捕获 `finishReason` / `usage` 并映射 `TIMEOUT` 为 504；共享 `extraBudget` 确保 Step 2 额外调用严格 ≤ 1（`conservative` 下限抬升至 512 / 3.0x）；截断结果绝不落地或写入缓存；仅在明确关闭思考时下发 `temperature: 0.2`。
+- 提示词与检测加固：单行 `[C]`/`[S]`/`[E]` 剥离与原稿守卫、SWR `cacheEpoch` 代际隔离、条件确定性 `<draft_n>` 边界标签、`validateCandidate` 前置门禁与占位符修复、数字锚点边界匹配、`O(N)` JSON 状态机、Windows 路径与 ISO 日期/时刻锚点、DSH 0.4 目录事件失效、错误通知 5500ms TTL，以及补齐 `package.json` 的 `./icon` 导出。
+
+### 0.1.4
+
+- 兼容性：扩展 `engines.dsh` 至 `>=0.2.1-rc.2 <0.5.0-0`（支持 DSH `0.4.0-rc.1`）。
+- 流式结束错误处理：`runCall` 处理 `finish` chunk 中的 `error` 与 `aborted` 状态，避免静默失败。
 
 ### 0.1.3
 

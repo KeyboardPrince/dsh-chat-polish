@@ -1,6 +1,6 @@
 {
   "name": "dsh-chat-polish",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Polish the chat draft in place from a sparkle chip in the composer, with the model picking the layer for each draft.",
   "license": "MIT",
   "author": "KeyboardPrince",
@@ -19,6 +19,7 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./locale/*.json": "./locale/*.json"
