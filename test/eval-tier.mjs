@@ -188,17 +188,20 @@ function realModel() {
         }
         const addUsage = (usage) => {
           if (!usage) return
-          const prompt = usage.prompt_tokens ?? 0
-          const cached = usage.prompt_tokens_details?.cached_tokens ?? 0
-          const completion = usage.completion_tokens ?? 0
-          const reasoning = usage.completion_tokens_details?.reasoning_tokens ?? 0
+          const prompt = usage.prompt_tokens ?? usage.inputTokens ?? 0
+          const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.cacheReadTokens ?? 0
+          const cacheWrite = usage.prompt_tokens_details?.cache_creation_tokens ?? usage.cacheWriteTokens ?? 0
+          const completion = usage.completion_tokens ?? usage.outputTokens ?? 0
+          const reasoning = usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoningTokens ?? 0
           attempt.promptTokens += prompt
           attempt.cachedTokens += cached
+          attempt.cacheWriteTokens = (attempt.cacheWriteTokens ?? 0) + cacheWrite
           attempt.completionTokens += completion
           attempt.reasoningTokens += reasoning
           if (telemetry) {
             telemetry.promptTokens += prompt
             telemetry.cachedTokens += cached
+            telemetry.cacheWriteTokens = (telemetry.cacheWriteTokens ?? 0) + cacheWrite
             telemetry.completionTokens += completion
             telemetry.reasoningTokens += reasoning
           }
@@ -246,12 +249,20 @@ function realModel() {
                   continue
                 }
                 attempt.chunks += 1
-                addUsage(chunk.usage)
-                const choice = chunk.choices?.[0]
-                if (choice?.finish_reason) {
-                  attempt.finishReason = choice.finish_reason
-                  if (telemetry) telemetry.finishReason = choice.finish_reason
+                if (chunk.usage) {
+                  addUsage(chunk.usage)
+                  yield {
+                    type: 'usage',
+                    usage: {
+                      inputTokens: chunk.usage.prompt_tokens ?? 0,
+                      outputTokens: chunk.usage.completion_tokens ?? 0,
+                      cacheReadTokens: chunk.usage.prompt_tokens_details?.cached_tokens ?? 0,
+                      cacheWriteTokens: chunk.usage.prompt_tokens_details?.cache_creation_tokens ?? 0,
+                      reasoningTokens: chunk.usage.completion_tokens_details?.reasoning_tokens ?? 0,
+                    },
+                  }
                 }
+                const choice = chunk.choices?.[0]
                 const delta = choice?.delta
                 const reasoningPiece = delta?.reasoning_content ?? delta?.reasoning ?? ''
                 if (typeof reasoningPiece === 'string' && reasoningPiece.length > 0) {
@@ -268,6 +279,14 @@ function realModel() {
                     if (telemetry) telemetry.outputChars += textPiece.length
                   }
                   yield { type: 'text-delta', index: 0, text: textPiece }
+                }
+                if (choice?.finish_reason) {
+                  attempt.finishReason = choice.finish_reason
+                  if (telemetry) telemetry.finishReason = choice.finish_reason
+                  yield {
+                    type: 'finish',
+                    reason: { kind: choice.finish_reason === 'length' ? 'max-tokens' : choice.finish_reason },
+                  }
                 }
               }
             }
@@ -451,6 +470,7 @@ async function run() {
       outputChars: 0,
       promptTokens: 0,
       cachedTokens: 0,
+      cacheWriteTokens: 0,
       completionTokens: 0,
       reasoningTokens: 0,
       reasoningEffortRequested: null,
@@ -549,8 +569,14 @@ async function run() {
   console.log(
     `modelAttempts: n=${attempted.length} failed=${failedAttempts.length} p50=${pctOf(attemptedTimes, 0.5)}ms p95=${pctOf(attemptedTimes, 0.95)}ms | okCalls n=${modelCalls.length} p50=${pctOf(modelTimes, 0.5)}ms avg=${avg(modelTimes)}ms p95=${pctOf(modelTimes, 0.95)}ms firstTextAvg=${avgOf('ttftMs', modelCalls)}ms modelMsAvg=${avgOf('modelMs', modelCalls)}ms nonModelResidualAvg=${avgOf('nonModelResidualMs', modelCalls)}ms firstReasoningAvg=${avgOf('firstReasoningMs', modelCalls)}ms`,
   )
+  const totalPromptTokens = modelCalls.reduce((s, r) => s + (r.promptTokens ?? 0), 0)
+  const totalCachedTokens = modelCalls.reduce((s, r) => s + (r.cachedTokens ?? 0), 0)
+  const totalCompletionTokens = modelCalls.reduce((s, r) => s + (r.completionTokens ?? 0), 0)
+  const totalReasoningTokens = modelCalls.reduce((s, r) => s + (r.reasoningTokens ?? 0), 0)
+  const cacheHitRate = totalPromptTokens > 0 ? ((totalCachedTokens / totalPromptTokens) * 100).toFixed(1) : '0.0'
+  const reasoningPct = totalCompletionTokens > 0 ? ((totalReasoningTokens / totalCompletionTokens) * 100).toFixed(1) : '0.0'
   console.log(
-    `tokens: promptAvg=${avgOf('promptTokens', modelCalls)} cachedAvg=${avgOf('cachedTokens', modelCalls)} completionAvg=${avgOf('completionTokens', modelCalls)} reasoningAvg=${avgOf('reasoningTokens', modelCalls)} effortSent=[${efforts.join(',')}]`,
+    `tokens: promptAvg=${avgOf('promptTokens', modelCalls)} cachedAvg=${avgOf('cachedTokens', modelCalls)} cacheWriteAvg=${avgOf('cacheWriteTokens', modelCalls)} completionAvg=${avgOf('completionTokens', modelCalls)} reasoningAvg=${avgOf('reasoningTokens', modelCalls)} cacheHitRate=${cacheHitRate}% reasoningPct=${reasoningPct}% effortSent=[${efforts.join(',')}]`,
   )
 }
 function loadCorpusByName(name) {
