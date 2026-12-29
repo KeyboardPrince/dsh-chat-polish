@@ -41,6 +41,7 @@ import {
   needsClarifyGate,
   needsFullDeaiLexicon,
   parsePrefixRoutedOutput,
+  pickDraftTag,
   polishAutoRouteBlocks,
   polishBlocks,
   polishClassifyPrompt,
@@ -1371,7 +1372,7 @@ describe('polish route', () => {
   })
 
   it('caps Step 2 maxTokens dynamically only when thinking is explicitly turned off, never starving reasoning models', async () => {
-    assert.equal(computeStep2MaxTokens(10, 'conservative', 16384), 256)
+    assert.equal(computeStep2MaxTokens(10, 'conservative', 16384), 512)
     assert.equal(computeStep2MaxTokens(10, 'standard', 16384), 768)
     assert.equal(computeStep2MaxTokens(500, 'expand', 16384), 2250)
 
@@ -1385,7 +1386,8 @@ describe('polish route', () => {
     await postPolish(app1.polishRoute(), { text: '这个报错是什么意思？' })
     const offCall = offModel.polishCalls()[0]
     assert.equal(offCall.reasoningEffort, 'off')
-    assert.ok(offCall.maxTokens >= 256 && offCall.maxTokens <= 1024, `expected bounded maxTokens, got ${offCall.maxTokens}`)
+    assert.equal(offCall.temperature, 0.2)
+    assert.ok(offCall.maxTokens >= 512 && offCall.maxTokens <= 1024, `expected bounded maxTokens, got ${offCall.maxTokens}`)
     app1.teardown()
 
     const reasoningModel = fakeModel({
@@ -1399,6 +1401,7 @@ describe('polish route', () => {
     const rCall = reasoningModel.polishCalls()[0]
     assert.equal(rCall.reasoningEffort, undefined)
     assert.equal(rCall.maxTokens, undefined, 'must not starve reasoning model with tight maxTokens')
+    assert.equal(rCall.temperature, undefined, 'must omit temperature when thinking is not turned off')
     app2.teardown()
   })
 
@@ -1681,6 +1684,421 @@ describe('polish route', () => {
     assert.equal(resLeak.status, 502)
     assert.match(resLeak.body.message, /tier label/)
     leakApp.teardown()
+  })
+
+  it('handles max-tokens truncation with single relaxed retry, blocks double truncation, and maps TIMEOUT to 504', async () => {
+    const truncOnce = fakeModel({
+      modelInfo: {
+        defaultMaxTokens: 16384,
+        reasoning: { efforts: [{ id: 'off' }, { id: 'high' }], defaultEffort: 'high' },
+      },
+      chunksQueue: [
+        [
+          { type: 'text-delta', index: 0, text: '半截输出' },
+          { type: 'finish', reason: { kind: 'max-tokens' } },
+        ],
+        [
+          { type: 'text-delta', index: 0, text: '完整的润色输出。' },
+          { type: 'finish', reason: { kind: 'stop' } },
+        ],
+      ],
+    })
+    const app1 = await boot({ model: truncOnce })
+    const res1 = await postPolish(app1.polishRoute(), { text: '这个报错是什么意思？' })
+    assert.equal(res1.status, 200)
+    assert.equal(res1.body.text, '完整的润色输出。')
+    assert.equal(truncOnce.polishCalls().length, 2)
+    assert.equal(truncOnce.polishCalls()[1].maxTokens, 16384)
+    app1.teardown()
+
+    // Double truncation fails 502 and does not populate polishCache.
+    const truncTwice = fakeModel({
+      modelInfo: {
+        defaultMaxTokens: 16384,
+        reasoning: { efforts: [{ id: 'off' }, { id: 'high' }], defaultEffort: 'high' },
+      },
+      chunks: [
+        { type: 'text-delta', index: 0, text: '半截' },
+        { type: 'finish', reason: { kind: 'max-tokens' } },
+      ],
+    })
+    const app2 = await boot({ model: truncTwice })
+    const res2 = await postPolish(app2.polishRoute(), { text: '这个报错是什么意思？' })
+    assert.equal(res2.status, 502)
+    assert.equal(truncTwice.polishCalls().length, 2)
+    const res2Again = await postPolish(app2.polishRoute(), { text: '这个报错是什么意思？' })
+    assert.equal(res2Again.status, 502)
+    assert.equal(truncTwice.polishCalls().length, 4, 'truncated output must never be cached')
+    app2.teardown()
+
+    // finish.reason.kind === 'error' with failure.code === 'TIMEOUT' maps to 504.
+    const timeoutModel = fakeModel({
+      chunks: [
+        { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'upstream timeout' } } },
+      ],
+    })
+    const app3 = await boot({ model: timeoutModel })
+    const res3 = await postPolish(app3.polishRoute(), { text: '这个报错是什么意思？' })
+    assert.equal(res3.status, 504)
+    app3.teardown()
+  })
+
+  it('caps Step 2 extra calls to 1 via shared extraBudget even when repair encounters empty output', async () => {
+    const model = fakeModel({
+      modelInfo: {
+        defaultMaxTokens: 16384,
+        reasoning: { efforts: [{ id: 'off' }, { id: 'high' }], defaultEffort: 'high' },
+      },
+      chunksQueue: [
+        [{ type: 'text-delta', index: 0, text: '请添加该选项。' }], // drops --dry-run
+        [{ type: 'text-delta', index: 0, text: '' }], // repair returns empty: must NOT trigger a 3rd call
+      ],
+    })
+    const app = await boot({ model })
+    const res = await postPolish(app.polishRoute(), { text: '给 CLI 加 --dry-run' })
+    assert.equal(res.status, 200)
+    assert.equal(res.body.text, '请添加该选项。')
+    assert.equal(model.polishCalls().length, 2, 'repair call must not spawn an internal retry (<= 2 total Step 2 calls)')
+    app.teardown()
+  })
+
+  it('strips single-line [C]/[S]/[E] tags with original guard and uses deterministic <draft_n> tags', async () => {
+    assert.deepEqual(parsePrefixRoutedOutput('[C] 今天上线延后了'), {
+      layer: 'conservative',
+      text: '今天上线延后了',
+    })
+    assert.deepEqual(parsePrefixRoutedOutput('[S]: 请修改超时时间'), {
+      layer: 'standard',
+      text: '请修改超时时间',
+    })
+    assert.deepEqual(parsePrefixRoutedOutput('[C] 用户原有标签', '[C] 用户原有标签'), {
+      layer: null,
+      text: '[C] 用户原有标签',
+    })
+
+    assert.equal(pickDraftTag('普通草稿'), 'draft')
+    assert.equal(pickDraftTag('包含 <draft> 标签'), 'draft_1')
+    assert.equal(pickDraftTag('包含 <draft> 和 <draft_1>'), 'draft_2')
+
+    const model = fakeModel({
+      chunks: [{ type: 'text-delta', index: 0, text: '<draft_1>\n这个 <draft> 标签是什么意思？\n</draft_1>' }],
+    })
+    const app = await boot({ model })
+    const res = await postPolish(app.polishRoute(), { text: '这个 <draft> 标签是什么意思？' })
+    assert.equal(res.status, 200)
+    assert.equal(res.body.text, '这个 <draft> 标签是什么意思？')
+    const userMsg = model.polishCalls()[0].messages[0].content[0].text
+    assert.match(userMsg, /^<draft_1>\n/)
+    app.teardown()
+  })
+
+  it('checks numeric anchor boundaries, extracts Windows paths and ISO dates/times, and parses JSON in O(N)', () => {
+    // 3 must not match 13 or 300; 二十 must not match 一百二十.
+    assert.deepEqual(findMissingFactAnchors('重试 3 次', '重试 13 次'), ['3次'])
+    assert.deepEqual(findMissingFactAnchors('重试 3 次', '重试 3 次'), [])
+    assert.deepEqual(findMissingFactAnchors('等待 20 秒', '等待一百二十秒'), ['20秒'])
+
+    const anchors = extractHardFactAnchors('检查 C:\\Users\\a\\b.ts 在 2026-12-01 14:30 的日志')
+    const values = anchors.map((a) => a.raw)
+    assert.ok(values.includes('C:\\Users\\a\\b.ts'), `missing Windows path in ${JSON.stringify(values)}`)
+    assert.ok(values.includes('2026-12-01'), `missing ISO date in ${JSON.stringify(values)}`)
+    assert.ok(values.includes('14:30'), `missing 24h time in ${JSON.stringify(values)}`)
+
+    const bigJsonLines = ['请看这个 JSON：', '{']
+    for (let i = 0; i < 200; i += 1) {
+      bigJsonLines.push(`  "k${i}": { "v": ${i} }${i === 199 ? '' : ','}`)
+    }
+    bigJsonLines.push('}')
+    const extracted = extractPastedBlocks(bigJsonLines.join('\n'))
+    assert.equal(extracted.blocks.length, 1)
+    assert.equal(extracted.blocks[0].kind, 'json')
+  })
+
+  it('invalidates caches on llm/adapters-updated and llm/models-updated and disposes listeners', async () => {
+    const listeners = new Map()
+    let offCount = 0
+    const model = fakeModel()
+    const routes = []
+    const disposers = []
+    const ctx = {
+      effect(factory, label) {
+        const d = factory()
+        if (typeof d === 'function') disposers.push({ label, dispose: d })
+        return d
+      },
+      connection: {
+        fetch: {
+          register(def) {
+            routes.push(def)
+            return () => {}
+          },
+        },
+      },
+      inject(_names, cb) {
+        cb({
+          llm: model.llm,
+          agentDefaultModel: model.agentDefaultModel,
+          on(event, fn) {
+            listeners.set(event, fn)
+            return () => {
+              offCount += 1
+              listeners.delete(event)
+            }
+          },
+          effect(factory, label) {
+            const d = factory()
+            if (typeof d === 'function') disposers.push({ label, dispose: d })
+            return d
+          },
+        })
+      },
+    }
+    apply(ctx)
+    assert.ok(listeners.has('llm/adapters-updated'))
+    assert.ok(listeners.has('llm/models-updated'))
+    const polish = routes.find((r) => r.path.endsWith('.polish'))
+    await postPolish(polish, { text: '这个报错是什么意思？' })
+    const before = model.stats.resolveInfoCalls
+    listeners.get('llm/models-updated')('p')
+    await postPolish(polish, { text: '第二个报错是什么意思？' })
+    assert.equal(model.stats.resolveInfoCalls, before + 1)
+
+    listeners.get('llm/adapters-updated')()
+    await postPolish(polish, { text: '第三个报错是什么意思？' })
+    assert.equal(model.stats.resolveInfoCalls, before + 2)
+
+    for (const d of disposers) d.dispose()
+    assert.equal(offCount, 2)
+    assert.equal(listeners.size, 0)
+  })
+
+  it('validates richContext strictly and rejects invalid shapes with HTTP 400', async () => {
+    const model = fakeModel()
+    const app = await boot({ model })
+    for (const bad of [
+      'quote',
+      ['quote'],
+      { before: 'quote' },
+      { before: ['file'] },
+      { after: new Array(9).fill('quote') },
+    ]) {
+      const res = await postPolish(app.polishRoute(), { text: '详细讲解', richContext: bad })
+      assert.equal(res.status, 400, `expected 400 for richContext=${JSON.stringify(bad)}`)
+    }
+    assert.equal(model.calls.length, 0)
+
+    const ok = await postPolish(app.polishRoute(), {
+      text: '详细讲解',
+      richContext: { before: ['ref', 'quote', 'ref'], after: ['quote'] },
+    })
+    assert.equal(ok.status, 200)
+    const userMsg = model.polishCalls()[0].messages[0].content[0].text
+    assert.match(userMsg, /external quoted passage and referenced item above and quoted passage below/)
+    assert.doesNotMatch(userMsg, /\bpasted\b/i)
+    app.teardown()
+  })
+
+  it('suppresses POLISH_MISSING_INFO and preserves invariant KV prefix when richContext is present', async () => {
+    const model = fakeModel({ chunks: [{ type: 'text-delta', index: 0, text: '[S]\n请详细讲解。' }] })
+    const app = await boot({ model })
+    const { status } = await postPolish(app.polishRoute(), {
+      text: '详细讲解',
+      richContext: { before: ['quote'] },
+    })
+    assert.equal(status, 200)
+    const call = model.polishCalls()[0]
+    const missing = polishBlocks(false, 'standard').find((b) => b.id === 'missing').text
+    assert.ok(!call.system.includes(missing), 'POLISH_MISSING_INFO must be omitted when richContext is present')
+    const invariantPrefix = polishBlocks(false, 'standard')
+      .slice(0, 3)
+      .map((b) => b.text)
+      .join('\n\n')
+    assert.ok(call.system.startsWith(invariantPrefix), 'core/self-check/contract KV prefix must remain identical')
+    const userMsg = call.messages[0].content[0].text
+    assert.match(userMsg, /external quoted passage is already attached above this draft and kept separately/)
+    assert.doesNotMatch(userMsg, /\bpasted\b/i)
+    app.teardown()
+  })
+
+  it('isolates polishCache entries by richContext shape', async () => {
+    const model = fakeModel({
+      chunksQueue: [
+        [{ type: 'text-delta', index: 0, text: '无上下文版' }],
+        [{ type: 'text-delta', index: 0, text: '上方引用版' }],
+        [{ type: 'text-delta', index: 0, text: '下方引用版' }],
+      ],
+    })
+    const app = await boot({ model })
+    const r1 = await postPolish(app.polishRoute(), { text: '详细讲解' })
+    const r2 = await postPolish(app.polishRoute(), { text: '详细讲解', richContext: { before: ['quote'] } })
+    const r3 = await postPolish(app.polishRoute(), { text: '详细讲解', richContext: { after: ['quote'] } })
+    assert.equal(r1.body.text, '无上下文版\n开始前请先向我确认缺失的具体信息。')
+    assert.equal(r2.body.text, '上方引用版')
+    assert.equal(r3.body.text, '下方引用版')
+    assert.equal(model.polishCalls().length, 3, 'different richContext shapes must not collide in polishCache')
+
+    // Repeat of r2 hits cache.
+    const r2Cached = await postPolish(app.polishRoute(), { text: '详细讲解', richContext: { before: ['quote'] } })
+    assert.equal(r2Cached.body.text, '上方引用版')
+    assert.equal(model.polishCalls().length, 3)
+    app.teardown()
+  })
+
+  it('validates richContext.quotes strictly, sanitizes and truncates on the Host (400 / 600 code points)', async () => {
+    const model = fakeModel({ chunks: [{ type: 'text-delta', index: 0, text: '请详细讲解。' }] })
+    const app = await boot({ model })
+    for (const quotes of [
+      'nope',
+      new Array(9).fill({ position: 'before', text: 'a' }),
+      [null],
+      [[]],
+      [{ position: 'middle', text: 'a' }],
+      [{ position: 'before', text: 42 }],
+      [{ position: 'before', text: 'a'.repeat(MAX_CHARS + 1) }],
+    ]) {
+      const res = await postPolish(app.polishRoute(), {
+        text: '详细讲解',
+        richContext: { before: ['quote'], quotes },
+      })
+      assert.equal(res.status, 400, `expected 400 for quotes=${JSON.stringify(quotes).slice(0, 60)}`)
+    }
+    assert.equal(model.calls.length, 0)
+
+    const q1 = `\u0000\u0008  ${'😀'.repeat(500)}\uFFFC  `
+    const q2 = `${'乙'.repeat(400)}`
+    const ok = await postPolish(app.polishRoute(), {
+      text: '详细讲解',
+      richContext: {
+        before: ['quote'],
+        quotes: [
+          { position: 'before', text: q1 },
+          { position: 'after', text: q2 },
+        ],
+      },
+    })
+    assert.equal(ok.status, 200)
+    const userMsg = model.polishCalls()[0].messages[0].content[0].text
+    const wrapped = userMsg.match(/<ref_context>\n([\s\S]*?)\n<\/ref_context>/)
+    assert.ok(wrapped, 'quote excerpts wrapped in <ref_context>')
+    const body = wrapped[1]
+    assert.doesNotMatch(body, /[\u0000-\u0008\uFFFC]/u)
+    const parts = body.split('\n---\n')
+    assert.equal(parts.length, 2)
+    const p1 = parts[0].replace(/^\[Above\] /, '')
+    const p2 = parts[1].replace(/^\[Below\] /, '')
+    assert.ok(Array.from(p1).length <= 400, `Host single cap 400, got ${Array.from(p1).length}`)
+    assert.ok(Array.from(p1).length + Array.from(p2).length <= 600)
+    assert.ok(p2.length > 0)
+    app.teardown()
+  })
+
+  it('renders read-only quote guardrails in user message, keeps rule 4 autoRoute-only, and leaves system KV prefix intact', async () => {
+    const quoteText = '反向传播通过链式法则逐层计算梯度。'
+    const model = fakeModel({
+      onPolish: (_opts, idx) => (idx === 0 ? '[S]\n请详细讲解反向传播的链式法则。' : '请帮我看看超时问题。'),
+    })
+    const app = await boot({ model })
+    const r1 = await postPolish(app.polishRoute(), {
+      text: '详细讲解',
+      richContext: { before: ['quote'], quotes: [{ position: 'before', text: quoteText }] },
+    })
+    assert.equal(r1.status, 200)
+    const autoCall = model.polishCalls()[0]
+    const autoUser = autoCall.messages[0].content[0].text
+    assert.ok(autoUser.includes('<ref_context>\n' + quoteText + '\n</ref_context>'))
+    assert.ok(autoUser.includes('Rules for the quoted reference:'))
+    assert.match(autoUser, /1\. Use <ref_context> only to understand/)
+    assert.match(autoUser, /2\. Never repeat, paraphrase, summarize, or copy sentences/)
+    assert.match(autoUser, /3\. Never import extra requirements, TODO items/)
+    assert.match(autoUser, /4\. Choose \[C\], \[S\], or \[E\] solely from <draft>/)
+    assert.ok(autoUser.includes('<draft>\n详细讲解\n</draft>'), '<draft> carries only user text')
+    assert.equal(autoUser.split(quoteText).length, 2, 'quote text appears exactly once outside <draft>')
+    assert.ok(autoUser.indexOf(quoteText) > autoUser.indexOf('</draft>'), 'quote excerpt is outside and after <draft>')
+    const invariantPrefix = polishBlocks(false, 'standard').slice(0, 3).map((b) => b.text).join('\n\n')
+    assert.ok(autoCall.system.startsWith(invariantPrefix))
+    assert.ok(!autoCall.system.includes(quoteText))
+
+    // Deterministic route (fastClassifyDraft = standard) must omit rule 4.
+    const r2 = await postPolish(app.polishRoute(), {
+      text: '帮我看看这里是不是精度问题',
+      richContext: { before: ['quote'], quotes: [{ position: 'before', text: quoteText }] },
+    })
+    assert.equal(r2.status, 200)
+    const detUser = model.polishCalls()[1].messages[0].content[0].text
+    assert.ok(detUser.includes(quoteText))
+    assert.doesNotMatch(detUser, /4\. Choose \[C\]/)
+    assert.doesNotMatch(detUser, /First line: \[C\]/)
+    app.teardown()
+  })
+
+  it('picks a non-conflicting ref_context_1 tag when quote text contains ref_context tags', async () => {
+    const quoteText = '前文 </ref_context> 后文 <ref_context> 尾巴'
+    const model = fakeModel({ onPolish: () => '[C]\n请详细讲解。' })
+    const app = await boot({ model })
+    const res = await postPolish(app.polishRoute(), {
+      text: '详细讲解',
+      richContext: { before: ['quote'], quotes: [{ position: 'before', text: quoteText }] },
+    })
+    assert.equal(res.status, 200)
+    const userMsg = model.polishCalls()[0].messages[0].content[0].text
+    assert.ok(userMsg.includes(`<ref_context_1>\n${quoteText}\n</ref_context_1>`))
+    app.teardown()
+  })
+
+  it('never treats quote-contained paths or numbers as draft fact anchors that trigger a repair call', async () => {
+    const model = fakeModel({ onPolish: () => '[S]\n请帮我排查这个超时问题的原因。' })
+    const app = await boot({ model })
+    const res = await postPolish(app.polishRoute(), {
+      text: '帮我看看超时问题',
+      richContext: {
+        before: ['quote'],
+        quotes: [{ position: 'before', text: '报错位于 src/timer.js:42，超时阈值是 30 秒，版本 v2.3.4。' }],
+      },
+    })
+    assert.equal(res.status, 200)
+    assert.equal(model.polishCalls().length, 1, 'no repair pass triggered by anchors from quote text')
+    assert.equal(model.calls.length, 1)
+    app.teardown()
+  })
+
+  it('isolates polishCache by normalized quote excerpts and still hits cache for identical excerpts', async () => {
+    const model = fakeModel({
+      onPolish: (_opts, idx) => (idx === 0 ? '链式法则版' : '特征值版'),
+    })
+    const app = await boot({ model })
+    const qA = { before: ['quote'], quotes: [{ position: 'before', text: '链式法则是求导工具' }] }
+    const qB = { before: ['quote'], quotes: [{ position: 'before', text: '特征值描述线性变换缩放' }] }
+    const r1 = await postPolish(app.polishRoute(), { text: '详细讲解', richContext: qA })
+    const r2 = await postPolish(app.polishRoute(), { text: '详细讲解', richContext: qB })
+    assert.equal(r1.body.text, '链式法则版')
+    assert.equal(r2.body.text, '特征值版')
+    assert.equal(model.polishCalls().length, 2, 'different quote bodies must not share cache entries')
+    const r1Again = await postPolish(app.polishRoute(), { text: '详细讲解', richContext: qA })
+    assert.equal(r1Again.body.text, '链式法则版')
+    assert.equal(model.polishCalls().length, 2, 'identical quote excerpts hit polishCache')
+    app.teardown()
+  })
+
+  it('two-step mode keeps Step 1 classifier blind to quote excerpts while Step 2 receives them', async () => {
+    const quoteText = 'SECRET_QUOTE_BODY_链式法则'
+    const model = fakeModel({
+      classifyText: 'CONSERVATIVE',
+      onPolish: () => '请详细讲解反向传播的链式法则。',
+    })
+    const app = await boot({ model, routingMode: 'two-step' })
+    const res = await postPolish(app.polishRoute(), {
+      text: '详细讲解',
+      richContext: { before: ['quote'], quotes: [{ position: 'before', text: quoteText }] },
+    })
+    assert.equal(res.status, 200)
+    assert.equal(model.classifyCalls().length, 1)
+    assert.equal(model.polishCalls().length, 1)
+    const step1User = model.classifyCalls()[0].messages[0].content[0].text
+    const step2User = model.polishCalls()[0].messages[0].content[0].text
+    assert.ok(!step1User.includes(quoteText), 'Step 1 prompt must not see quote excerpts')
+    assert.ok(!step1User.includes('<ref_context>'))
+    assert.ok(step2User.includes(quoteText), 'Step 2 prompt receives quote excerpts')
+    app.teardown()
   })
 })
 
