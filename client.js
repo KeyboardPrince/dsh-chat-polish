@@ -71,6 +71,11 @@ window.__ModuleLoader__.load({
         polishCancelled: 'Polish cancelled.',
         polishUndo: 'Undo polish',
         polishUndone: 'Undone. The draft is back to what it was before polishing.',
+        polishHasRichBlocks: 'Drafts with reference chips or quote blocks cannot be polished in place yet.',
+        polishNoUserText: 'Type what you want to polish alongside the quote or reference.',
+        polishNoChanges: 'The draft is already clear — no changes needed.',
+        polishApplyFailed: 'Could not apply the polished draft. Your draft was left unchanged.',
+        polishUndoFailed: 'Could not undo the polish right now. Your draft was left unchanged.',
         polishErrModelUnavailable: 'The polish model is unavailable. Pick another on the plugin details page.',
         polishModelLabel: 'Polish model',
         polishModelFollow: 'Follow the conversation model (default)',
@@ -95,6 +100,11 @@ window.__ModuleLoader__.load({
         polishCancelled: '已取消润色。',
         polishUndo: '撤销润色',
         polishUndone: '已撤销，输入框回到润色前的内容。',
+        polishHasRichBlocks: '含引用卡片或引用块时暂不支持保真润色。',
+        polishNoUserText: '请先输入需要润色的内容。',
+        polishNoChanges: '原文已足够清晰，未做改动。',
+        polishApplyFailed: '无法写入润色结果，草稿保持原样。',
+        polishUndoFailed: '暂时无法撤销本次润色，草稿保持原样。',
         polishErrModelUnavailable: '润色模型不可用，请在插件详情页重新选择。',
         polishModelLabel: '润色模型',
         polishModelFollow: '跟随对话模型（默认）',
@@ -147,7 +157,149 @@ window.__ModuleLoader__.load({
      * itself spins; the result replaces the draft; the button appears only
      * when the draft has text, with no setting that can hide it.
      */
-    const PolishIcon = function PolishIcon({ t, useInput, inputActions, useProjection, notify }) {
+    const REFERENCE_PLACEHOLDER_RE = /[\uE100-\uE11D\uFFFC]/gu
+    const MAX_RICH_QUOTES = 8
+    const MAX_QUOTE_EXCERPT_CHARS = 400
+    const MAX_TOTAL_QUOTE_EXCERPT_CHARS = 600
+
+    function cleanQuoteExcerptText(value) {
+      return String(value)
+        .replace(/\r\n?/g, '\n')
+        .replace(/[\uE100-\uE11D\uFFFC]/gu, '')
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+        .trim()
+    }
+
+    function sliceQuoteExcerpt(text, limit) {
+      const cps = Array.from(text)
+      if (cps.length <= limit) return text
+      const headCount = Math.floor(limit * 0.65)
+      const sep = '\n...\n'
+      const tailCount = limit - headCount - sep.length
+      if (limit <= 10 || tailCount <= 0) return cps.slice(0, limit).join('')
+      return `${cps.slice(0, headCount).join('')}${sep}${cps.slice(cps.length - tailCount).join('')}`
+    }
+
+    function collectQuoteExcerpts(candidates) {
+      const out = []
+      let total = 0
+      for (const item of candidates) {
+        if (out.length >= MAX_RICH_QUOTES || total >= MAX_TOTAL_QUOTE_EXCERPT_CHARS) break
+        const cleaned = cleanQuoteExcerptText(item.text)
+        if (cleaned === '') continue
+        const remaining = MAX_TOTAL_QUOTE_EXCERPT_CHARS - total
+        const sliced = sliceQuoteExcerpt(cleaned, Math.min(MAX_QUOTE_EXCERPT_CHARS, remaining))
+        const len = Array.from(sliced).length
+        if (len === 0) continue
+        out.push({ position: item.position, text: sliced })
+        total += len
+      }
+      return out
+    }
+
+    /**
+     * Validate a DSH 0.4 rich draft snapshot and resolve the single contiguous
+     * user-typed span that can be polished in place without disturbing any
+     * QuoteNode / ReferenceChipNode atoms. Returns `{ ok: false, reason }`
+     * whenever the draft is unsafe, ambiguous, or carries no user text.
+     */
+    function resolveEditableTarget(snapshot, curOccurrences, rich) {
+      if (rich.hasCommand === true || rich.text !== snapshot || !Array.isArray(rich.atoms)) {
+        return { ok: false, reason: 'rich-blocks' }
+      }
+      for (const atom of rich.atoms) {
+        if (
+          !atom ||
+          (atom.kind !== 'quote' && atom.kind !== 'ref') ||
+          !Number.isInteger(atom.offset) ||
+          !Number.isInteger(atom.length) ||
+          atom.offset < 0 ||
+          atom.length <= 0 ||
+          atom.offset + atom.length > snapshot.length
+        ) {
+          return { ok: false, reason: 'rich-blocks' }
+        }
+      }
+      const atoms = [...rich.atoms].sort((a, b) => a.offset - b.offset)
+      for (let i = 1; i < atoms.length; i += 1) {
+        if (atoms[i].offset < atoms[i - 1].offset + atoms[i - 1].length) {
+          return { ok: false, reason: 'rich-blocks' }
+        }
+      }
+      if (atoms.filter((a) => a.kind === 'ref').length !== curOccurrences.length) {
+        return { ok: false, reason: 'rich-blocks' }
+      }
+      if (atoms.length === 0) {
+        return {
+          ok: true,
+          isRich: false,
+          editStart: 0,
+          editEnd: snapshot.length,
+          detectStart: 0,
+          detectEnd: snapshot.length,
+          editText: snapshot,
+          richContext: null,
+        }
+      }
+      const gaps = []
+      for (let i = 0; i <= atoms.length; i += 1) {
+        const start = i === 0 ? 0 : atoms[i - 1].offset + atoms[i - 1].length
+        const end = i === atoms.length ? snapshot.length : atoms[i].offset
+        gaps.push({ index: i, start, end })
+      }
+      const nonEmpty = gaps.filter((g) => snapshot.slice(g.start, g.end).trim() !== '')
+      if (nonEmpty.length === 0) return { ok: false, reason: 'no-user-text' }
+      if (nonEmpty.length >= 2) return { ok: false, reason: 'rich-blocks' }
+      const g = nonEmpty[0]
+      const m = g.index
+      const leftAtoms = atoms.slice(0, m)
+      const rightAtoms = atoms.slice(m)
+      const rawSlice = snapshot.slice(g.start, g.end)
+      const leadWs = leftAtoms.length > 0 ? (rawSlice.match(/^\s+/)?.[0].length ?? 0) : 0
+      const trailWs = rightAtoms.length > 0 ? (rawSlice.match(/\s+$/)?.[0].length ?? 0) : 0
+      const editStart = g.start + leadWs
+      const editEnd = g.end - trailWs
+      if (editStart >= editEnd) return { ok: false, reason: 'no-user-text' }
+      const shift = leftAtoms.reduce((sum, a) => sum + (a.length - 1), 0)
+      const detectStart = editStart - shift
+      const detectEnd = editEnd - shift
+      const beforeKinds = [...new Set(leftAtoms.map((a) => a.kind))].sort()
+      const afterKinds = [...new Set(rightAtoms.map((a) => a.kind))].sort()
+      const quoteExcerpts = collectQuoteExcerpts([
+        ...leftAtoms
+          .filter((a) => a.kind === 'quote')
+          .map((a) => ({ position: 'before', text: typeof a.text === 'string' ? a.text : '' })),
+        ...rightAtoms
+          .filter((a) => a.kind === 'quote')
+          .map((a) => ({ position: 'after', text: typeof a.text === 'string' ? a.text : '' })),
+      ])
+      const richContext = {
+        ...(beforeKinds.length > 0 ? { before: beforeKinds } : {}),
+        ...(afterKinds.length > 0 ? { after: afterKinds } : {}),
+        ...(quoteExcerpts.length > 0 ? { quotes: quoteExcerpts } : {}),
+      }
+      return {
+        ok: true,
+        isRich: true,
+        editStart,
+        editEnd,
+        detectStart,
+        detectEnd,
+        editText: snapshot.slice(editStart, editEnd),
+        richContext,
+      }
+    }
+
+    const PolishIcon = function PolishIcon({
+      t,
+      useInput,
+      inputActions,
+      useProjection,
+      useAccess,
+      notify,
+      hasQuoteBlocks,
+      readRichDraft,
+    }) {
       const [busy, setBusy] = useState(false)
       const [undo, setUndo] = useState(null)
       // Hover rides component state: the chip is inline-styled, and :hover
@@ -162,6 +314,9 @@ window.__ModuleLoader__.load({
       const inputRef = useRef(null)
       const actionsRef = useRef(null)
       const bypassedDraftRef = useRef(null)
+      const polishBtnRef = useRef(null)
+      const undoBtnRef = useRef(null)
+      const pendingFocusRef = useRef(false)
       actionsRef.current = inputActions
       const activeWatch = busy || undo !== null
       const draftSignal = useInput((s) => {
@@ -169,6 +324,11 @@ window.__ModuleLoader__.load({
         const d = s?.draft ?? ''
         return activeWatch ? d : d.trim() !== ''
       })
+      // Subscribe to primitive values separately so useSyncExternalStore never
+      // loops on freshly allocated selector objects.
+      const phase = useInput((s) => s?.phase ?? 'plain')
+      const occurrenceCount = useInput((s) => (Array.isArray(s?.occurrences) ? s.occurrences.length : 0))
+      const promptDenied = typeof useAccess === 'function' ? useAccess('session/prompt') === false : false
       const hasDraft = typeof draftSignal === 'string' ? draftSignal.trim() !== '' : Boolean(draftSignal)
       const draft = typeof draftSignal === 'string' ? draftSignal : (inputRef.current?.draft ?? '')
       // The modelSelection projection delivers the VIEW `{ lastUsed, next }`
@@ -201,36 +361,57 @@ window.__ModuleLoader__.load({
         current.controller.abort()
       }, [draft, busy])
 
+      // Entering a non-plain phase (claimed command chip, adjudicating, or
+      // sending) while a polish is in flight aborts the request immediately.
+      useEffect(() => {
+        const current = inFlightRef.current
+        if (!busy || phase === 'plain' || current === null) return
+        current.reason = 'changed'
+        current.controller.abort()
+      }, [busy, phase])
+
       // The undo offer dies at the first user action that touches the draft
       // again: manual edits arrive here as a draft change, another polish
       // clears it below, and a send empties the draft.
       useEffect(() => {
-        if (undo !== null && draft !== undo.polished) {
-          if (draft === undo.before) bypassedDraftRef.current = undo.before
+        if (undo !== null && draft !== undo.polishedDraft) {
+          if (draft === undo.beforeDraft) bypassedDraftRef.current = undo.beforeDraft
           setUndo(null)
         }
       }, [draft, undo])
 
-      // Replace the whole draft through the action face's span insert, which
-      // the composer applies with its `paste` history tag — one independent
-      // undo step, so one Ctrl+Z restores the pre-polish text exactly. The
-      // plain setDraft() instead merges the replacement into the user's last
-      // typing step (`history-merge`, built for seeding): one Ctrl+Z then
-      // peeled that typing and the polish together. A span the editor cannot
-      // map or a stale revision falls back to setDraft.
-      const replaceDraft = useCallback((text) => {
+      // Return focus to the polish button only after a keyboard-triggered undo
+      // removes the undo button from the DOM.
+      useEffect(() => {
+        if (undo === null && pendingFocusRef.current) {
+          pendingFocusRef.current = false
+          polishBtnRef.current?.focus?.()
+        }
+      }, [undo])
+
+      // Replace a span through the action face's span insert, which the
+      // composer applies with its `paste` history tag — one independent undo
+      // step, so one Ctrl+Z restores the pre-polish draft (including intact
+      // quote/reference chips) exactly. When `captureInsertion`/`insertText`
+      // exist (DSH 0.3/0.4), a `false` return is fail-closed and NEVER falls
+      // back to `setDraft`. Only legacy hosts missing those APIs may fall back
+      // to `setDraft` on plain drafts.
+      const applySpan = useCallback((text, span, isRich = false) => {
         const actions = actionsRef.current
-        const capture =
-          typeof actions?.captureInsertion === 'function' ? actions.captureInsertion() : null
-        const applied =
-          capture && typeof actions?.insertText === 'function'
-            ? actions.insertText(text, {
-                start: 0,
-                end: (inputRef.current?.draft ?? '').length,
-                draftRev: capture.draftRev,
-              })
-            : false
-        if (applied !== true) actions?.setDraft?.(text)
+        const canInsert =
+          typeof actions?.captureInsertion === 'function' && typeof actions?.insertText === 'function'
+        if (canInsert) {
+          return actions.insertText(text, span) === true
+        }
+        const curPhase = inputRef.current?.phase ?? 'plain'
+        const curOccurrences = Array.isArray(inputRef.current?.occurrences)
+          ? inputRef.current.occurrences
+          : []
+        if (!isRich && curPhase === 'plain' && curOccurrences.length === 0 && typeof actions?.setDraft === 'function') {
+          actions.setDraft(text)
+          return true
+        }
+        return false
       }, [])
 
       const runPolish = useCallback(async () => {
@@ -245,11 +426,54 @@ window.__ModuleLoader__.load({
         const t0 = t
         const text = inputRef.current?.draft ?? ''
         if (text.trim() === '') return
-        if (exceedsCharLimit(text, MAX_POLISH_CHARS)) {
+        const curOccurrences = Array.isArray(inputRef.current?.occurrences)
+          ? inputRef.current.occurrences
+          : []
+        const rich = typeof readRichDraft === 'function' ? readRichDraft() : undefined
+        let target
+        if (rich === undefined) {
+          if (occurrenceCount > 0 || curOccurrences.length > 0 || hasQuoteBlocks?.()) {
+            notifyRef.current?.('info', t0 ? t0('polishHasRichBlocks') : 'rich blocks not supported')
+            return
+          }
+          target = {
+            ok: true,
+            isRich: false,
+            editStart: 0,
+            editEnd: text.length,
+            detectStart: 0,
+            detectEnd: text.length,
+            editText: text,
+            richContext: null,
+          }
+        } else if (rich === null) {
+          notifyRef.current?.('info', t0 ? t0('polishHasRichBlocks') : 'rich blocks not supported')
+          return
+        } else {
+          target = resolveEditableTarget(text, curOccurrences, rich)
+          if (!target.ok) {
+            const key = target.reason === 'no-user-text' ? 'polishNoUserText' : 'polishHasRichBlocks'
+            notifyRef.current?.('info', t0 ? t0(key) : key)
+            return
+          }
+        }
+        if (
+          target.isRich &&
+          (typeof actionsRef.current?.captureInsertion !== 'function' ||
+            typeof actionsRef.current?.insertText !== 'function')
+        ) {
+          notifyRef.current?.('info', t0 ? t0('polishHasRichBlocks') : 'rich blocks not supported')
+          return
+        }
+        if (exceedsCharLimit(target.editText, MAX_POLISH_CHARS)) {
           notifyRef.current?.('error', t0 ? t0('polishTooLong', { max: MAX_POLISH_CHARS }) : 'too long')
           return
         }
         const snapshot = text
+        const startRev =
+          (typeof actionsRef.current?.captureInsertion === 'function'
+            ? actionsRef.current.captureInsertion()?.draftRev
+            : undefined) ?? inputRef.current?.draftRev
         const shouldBypass = bypassedDraftRef.current === snapshot
         const controller = new AbortController()
         const inFlight = { snapshot, controller, reason: null }
@@ -260,7 +484,7 @@ window.__ModuleLoader__.load({
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
-              text: snapshot,
+              text: target.editText,
               // The Host fetch route sees no Session, so only this half can
               // know the draft carries attachments. One bit is enough: the
               // expand layer drops its "ask me what is unclear" line when an
@@ -269,6 +493,7 @@ window.__ModuleLoader__.load({
               inputRef.current.attachmentIds.length > 0
                 ? { attachments: true }
                 : {}),
+              ...(target.richContext ? { richContext: target.richContext } : {}),
               ...(shouldBypass ? { bypassCache: true } : {}),
               ...(selection == null
                 ? {}
@@ -294,21 +519,45 @@ window.__ModuleLoader__.load({
             return
           }
           const polished = typeof body.text === 'string' ? body.text : ''
-          if (polished === '') {
+          const cleanPolished = polished.replace(REFERENCE_PLACEHOLDER_RE, '')
+          if (cleanPolished.trim() === '') {
             notifyRef.current?.('error', t0 ? t0('polishErrModelOutput') : 'no output')
             return
           }
           // Apply only if the draft is still the text the polish started
-          // from: anything else means the user typed meanwhile, and their
-          // newer text wins over a result they can no longer see the origin
-          // of.
-          if ((inputRef.current?.draft ?? '') !== snapshot) {
+          // from and the composer is still in plain editing phase.
+          if (
+            (inputRef.current?.draft ?? '') !== snapshot ||
+            (inputRef.current?.phase ?? 'plain') !== 'plain'
+          ) {
             notifyRef.current?.('info', t0 ? t0('polishChanged') : 'dropped')
             return
           }
-          replaceDraft(polished)
+          const expectedFullAfter =
+            snapshot.slice(0, target.editStart) + cleanPolished + snapshot.slice(target.editEnd)
+          if (cleanPolished === target.editText) {
+            notifyRef.current?.('info', t0 ? t0('polishNoChanges') : 'no changes')
+            return
+          }
+          if (
+            !applySpan(
+              cleanPolished,
+              { start: target.detectStart, end: target.detectEnd, draftRev: startRev },
+              target.isRich,
+            )
+          ) {
+            notifyRef.current?.('error', t0 ? t0('polishApplyFailed') : 'apply failed')
+            return
+          }
           if (shouldBypass) bypassedDraftRef.current = null
-          setUndo({ before: snapshot, polished })
+          setUndo({
+            beforeDraft: snapshot,
+            polishedDraft: expectedFullAfter,
+            beforeText: target.editText,
+            detectStart: target.detectStart,
+            afterDetectEnd: target.detectStart + cleanPolished.length,
+            isRich: target.isRich,
+          })
         } catch (error) {
           if (controller.signal.aborted) {
             const key = inFlight.reason === 'changed' ? 'polishChanged' : 'polishCancelled'
@@ -321,19 +570,40 @@ window.__ModuleLoader__.load({
           setBusy(false)
           if (inFlightRef.current === inFlight) inFlightRef.current = null
         }
-      }, [busy, selection, t])
+      }, [applySpan, busy, hasQuoteBlocks, occurrenceCount, readRichDraft, selection, t])
 
       const undoPolish = useCallback(() => {
         if (undo === null) return
-        bypassedDraftRef.current = undo.before
-        replaceDraft(undo.before)
+        if (
+          (inputRef.current?.draft ?? '') !== undo.polishedDraft ||
+          (inputRef.current?.phase ?? 'plain') !== 'plain'
+        ) {
+          notifyRef.current?.('error', t ? t('polishUndoFailed') : 'undo failed')
+          return
+        }
+        const moveFocus = typeof document !== 'undefined' && document.activeElement === undoBtnRef.current
+        const curRev =
+          (typeof actionsRef.current?.captureInsertion === 'function'
+            ? actionsRef.current.captureInsertion()?.draftRev
+            : undefined) ?? inputRef.current?.draftRev
+        if (
+          !applySpan(
+            undo.beforeText,
+            { start: undo.detectStart, end: undo.afterDetectEnd, draftRev: curRev },
+            undo.isRich,
+          )
+        ) {
+          notifyRef.current?.('error', t ? t('polishUndoFailed') : 'undo failed')
+          return
+        }
+        bypassedDraftRef.current = undo.beforeDraft
+        if (moveFocus) pendingFocusRef.current = true
         notifyRef.current?.('info', t ? t('polishUndone') : 'undone')
         setUndo(null)
-      }, [undo, replaceDraft, t])
+      }, [undo, applySpan, t])
 
-      // Empty draft: no icon at all, so the seat renders nothing rather than a
-      // greyed button.
-      if (!hasDraft) return null
+      // Empty draft (or non-plain/denied composer when idle): render nothing.
+      if (!hasDraft || (!busy && (phase !== 'plain' || promptDenied))) return null
 
       // Both chips keep the composer's 28x28 round-seat geometry, but rest
       // quiet: transparent until hovered — the background is a hover
@@ -369,9 +639,11 @@ window.__ModuleLoader__.load({
           ? h(
               'button',
               {
+                ref: undoBtnRef,
                 type: 'button',
                 'aria-label': t?.('polishUndo') ?? 'undo polish',
                 title: t?.('polishUndo') ?? 'undo polish',
+                onMouseDown: (e) => e.preventDefault(),
                 onClick: undoPolish,
                 style: chipStyle('undo'),
                 ...chipHandlers('undo'),
@@ -402,10 +674,12 @@ window.__ModuleLoader__.load({
         h(
           'button',
           {
+            ref: polishBtnRef,
             type: 'button',
             'aria-label': label,
             title: label,
             'aria-busy': busy ? 'true' : 'false',
+            onMouseDown: (e) => e.preventDefault(),
             onClick: () => runPolish(),
             style: chipStyle('polish'),
             ...chipHandlers('polish'),
@@ -1043,6 +1317,39 @@ window.__ModuleLoader__.load({
                   order: 10,
                   locale: NS,
                   inject: (sessionId) => ({
+                    hasQuoteBlocks: () => {
+                      try {
+                        return (ctx.get('conversation')?.input?.shell?.(sessionId)?.draftSnapshot?.quotes?.length ?? 0) > 0
+                      } catch {
+                        return false
+                      }
+                    },
+                    readRichDraft: () => {
+                      try {
+                        const shell = ctx.get('conversation')?.input?.shell?.(sessionId)
+                        if (!shell || !('draftSnapshot' in shell)) return undefined
+                        const snap = shell.draftSnapshot
+                        if (!snap || typeof snap.text !== 'string') return null
+                        const refs = Array.isArray(snap.references)
+                          ? snap.references.map((r) => ({ kind: 'ref', offset: r.offset, length: r.length }))
+                          : []
+                        const quotes = Array.isArray(snap.quotes)
+                          ? snap.quotes.map((q) => ({
+                              kind: 'quote',
+                              offset: q.offset,
+                              length: q.length,
+                              text: typeof q.text === 'string' ? q.text : '',
+                            }))
+                          : []
+                        return {
+                          text: snap.text,
+                          hasCommand: snap.command !== undefined,
+                          atoms: [...refs, ...quotes],
+                        }
+                      } catch {
+                        return null
+                      }
+                    },
                     notify: (level, text) => {
                       try {
                         const shell = ctx.get('conversation')?.input?.shell?.(sessionId)
@@ -1058,14 +1365,17 @@ window.__ModuleLoader__.load({
                         clearTimeout(noticeTimers.get(sessionId))
                         noticeTimers.set(
                           sessionId,
-                          setTimeout(() => {
-                            noticeTimers.delete(sessionId)
-                            try {
-                              if (shell.notices.getSnapshot?.()?.seq === mine) shell.notices.set(null)
-                            } catch {
-                              // The store outlived the bar; clearing is best-effort.
-                            }
-                          }, NOTICE_TTL_MS),
+                          setTimeout(
+                            () => {
+                              noticeTimers.delete(sessionId)
+                              try {
+                                if (shell.notices.getSnapshot?.()?.seq === mine) shell.notices.set(null)
+                              } catch {
+                                // The store outlived the bar; clearing is best-effort.
+                              }
+                            },
+                            level === 'error' ? 5500 : NOTICE_TTL_MS,
+                          ),
                         )
                       } catch {
                         // Session gone mid-flight: the notice has nowhere to land.

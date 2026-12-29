@@ -86,7 +86,7 @@ const styleOf = (element) => element.getAttribute('style') ?? ''
  * rendered from one of them), and the notice store the seat's notify writes
  * into. Applying asserts that no settings-page entry was registered.
  */
-async function loadClient({ fetchImpl } = {}) {
+async function loadClient({ fetchImpl, sessionShells = {} } = {}) {
   const { React, act, JSDOM } = deps
 
   // A fresh DOM per mount: these tests are about lifetime, and a shared
@@ -183,6 +183,7 @@ async function loadClient({ fetchImpl } = {}) {
         if (id === 'session-gone') throw new Error('resolved no binding')
         const store = noticeStoreFor(id)
         return {
+          ...(sessionShells[id] ?? {}),
           notify: (level, text) => {
             notified.push({ id, level, text })
             store.seq += 1
@@ -257,8 +258,16 @@ async function loadClient({ fetchImpl } = {}) {
  */
 async function mountIcon({
   draft = '',
+  phase = 'plain',
+  occurrences = [],
   modelSelection = null,
   refuseInsert = false,
+  legacyNoInsert = false,
+  useAccess = undefined,
+  hasQuoteBlocks = undefined,
+  readRichDraft = undefined,
+  richAtoms = undefined,
+  richHasCommand = false,
   fetchImpl,
   attachments = [],
 } = {}) {
@@ -276,11 +285,37 @@ async function mountIcon({
   // A minimal input store shaped like the real one: a CACHED snapshot
   // (useSyncExternalStore requires a stable identity between reads), a
   // subscribe that notifies on change, and an update that swaps the snapshot.
-  // The snapshot carries `draftRev` like the real compose() state, and the
-  // action face models both apply paths: the full-span insertText (own undo
-  // step, rev-checked, span-mapped) and the setDraft fallback.
+  // The snapshot carries `draftRev`, `phase`, and `occurrences` like the real
+  // compose() state, and the action face models both apply paths: the
+  // full-span insertText (own undo step, rev-checked, span-mapped) and the
+  // legacy setDraft fallback.
   let rev = 7
-  let snapshot = { draft, draftRev: rev, attachmentIds: [...attachments] }
+  let currentAtoms = richAtoms ? richAtoms.map((a) => ({ ...a })) : null
+  let snapshot = {
+    draft,
+    draftRev: rev,
+    attachmentIds: [...attachments],
+    phase,
+    occurrences: [...occurrences],
+  }
+  const REFERENCE_PLACEHOLDER_RE = /[\uE100-\uE11D\uFFFC]/gu
+  const detectToFull = (detectPos, atoms) => {
+    const sorted = [...atoms].sort((a, b) => a.offset - b.offset)
+    let curFull = 0
+    let curDetect = 0
+    for (const a of sorted) {
+      const gapLen = a.offset - curFull
+      if (detectPos <= curDetect + gapLen) {
+        return curFull + (detectPos - curDetect)
+      }
+      if (detectPos === curDetect + gapLen + 1) {
+        return a.offset + a.length
+      }
+      curFull = a.offset + a.length
+      curDetect += gapLen + 1
+    }
+    return curFull + (detectPos - curDetect)
+  }
   const listeners = new Set()
   const getSnapshot = () => snapshot
   const subscribe = (listener) => {
@@ -289,7 +324,11 @@ async function mountIcon({
   }
   const update = (text) => {
     rev += 1
-    snapshot = { draft: text, draftRev: rev, attachmentIds: [...attachments] }
+    snapshot = { ...snapshot, draft: text, draftRev: rev, attachmentIds: [...attachments] }
+    listeners.forEach((l) => l())
+  }
+  const updatePhase = (nextPhase) => {
+    snapshot = { ...snapshot, phase: nextPhase }
     listeners.forEach((l) => l())
   }
   const useInput = (selector) =>
@@ -298,31 +337,61 @@ async function mountIcon({
   const insertCalls = []
   const setDraftCalls = []
   const notices = []
+  const inputActions = {
+    setDraft: (text) => {
+      setDraftCalls.push(text)
+      applied.push(text)
+      update(text)
+    },
+  }
+  if (!legacyNoInsert) {
+    inputActions.captureInsertion = () => ({
+      start: snapshot.draft.length,
+      end: snapshot.draft.length,
+      draftRev: snapshot.draftRev,
+    })
+    inputActions.insertText = (text, span) => {
+      insertCalls.push({ text, span })
+      if (refuseInsert) return false
+      if (span.draftRev !== snapshot.draftRev) return false
+      if (currentAtoms !== null) {
+        const clean = text.replace(REFERENCE_PLACEHOLDER_RE, '')
+        const fullStart = detectToFull(span.start, currentAtoms)
+        const fullEnd = detectToFull(span.end, currentAtoms)
+        if (fullStart < 0 || fullEnd < fullStart || fullEnd > snapshot.draft.length) return false
+        const overlapsAtom = currentAtoms.some((a) => a.offset < fullEnd && a.offset + a.length > fullStart)
+        if (overlapsAtom) return false
+        const delta = clean.length - (fullEnd - fullStart)
+        currentAtoms = currentAtoms.map((a) => (a.offset >= fullEnd ? { ...a, offset: a.offset + delta } : a))
+        const nextDraft = snapshot.draft.slice(0, fullStart) + clean + snapshot.draft.slice(fullEnd)
+        applied.push(clean)
+        update(nextDraft)
+        return true
+      }
+      if (span.start !== 0 || span.end !== snapshot.draft.length) return false
+      applied.push(text)
+      update(text)
+      return true
+    }
+  }
+  const effectiveReadRichDraft =
+    readRichDraft !== undefined
+      ? readRichDraft
+      : currentAtoms !== null
+        ? () => ({
+            text: snapshot.draft,
+            hasCommand: Boolean(richHasCommand),
+            atoms: currentAtoms.map((a) => ({ ...a })),
+          })
+        : undefined
   const props = {
     t: base.t,
     useInput,
-    inputActions: {
-      captureInsertion: () => ({
-        start: snapshot.draft.length,
-        end: snapshot.draft.length,
-        draftRev: snapshot.draftRev,
-      }),
-      insertText: (text, span) => {
-        insertCalls.push({ text, span })
-        if (refuseInsert) return false
-        if (span.draftRev !== snapshot.draftRev) return false
-        if (span.start !== 0 || span.end !== snapshot.draft.length) return false
-        applied.push(text)
-        update(text)
-        return true
-      },
-      setDraft: (text) => {
-        setDraftCalls.push(text)
-        applied.push(text)
-        update(text)
-      },
-    },
+    inputActions,
     useProjection: (key, selector) => (key === 'modelSelection' ? selector(modelSelection) : selector(undefined)),
+    ...(useAccess !== undefined ? { useAccess } : {}),
+    ...(hasQuoteBlocks !== undefined ? { hasQuoteBlocks } : {}),
+    ...(effectiveReadRichDraft !== undefined ? { readRichDraft: effectiveReadRichDraft } : {}),
     notify: (level, text) => notices.push({ level, text }),
   }
   let renders = 0
@@ -349,6 +418,11 @@ async function mountIcon({
     // act-wrapped so a test that edits the draft does not trip React's
     // outside-act warning (the store notifies synchronously).
     setDraft: (text) => deps.act(() => update(text)),
+    setPhase: (nextPhase) => deps.act(() => updatePhase(nextPhase)),
+    bumpRev: () => {
+      rev += 1
+      snapshot = { ...snapshot, draftRev: rev }
+    },
     get draftNow() {
       return snapshot.draft
     },
@@ -529,7 +603,7 @@ describe('composer seat', { skip }, () => {
     icon.unmountIcon()
   })
 
-  it('falls back to setDraft when the editor refuses the span insert', async () => {
+  it('does not fall back to setDraft when insertText exists and returns false', async () => {
     const icon = await mountIcon({
       draft: '帮我看看',
       refuseInsert: true,
@@ -540,9 +614,172 @@ describe('composer seat', { skip }, () => {
     })
     await icon.clickPolish()
     await icon.flush()
+    assert.deepEqual(icon.applied, [])
+    assert.equal(icon.setDraftCalls.length, 0)
+    assert.equal(icon.undoButton, undefined)
+    assert.equal(icon.draftNow, '帮我看看')
+    assert.equal(icon.notices.length, 1)
+    assert.equal(icon.notices[0].level, 'error')
+    assert.match(icon.notices[0].text, /无法写入/)
+    icon.unmountIcon()
+  })
+
+  it('falls back to setDraft on legacy hosts missing insertText when draft is plain', async () => {
+    const icon = await mountIcon({
+      draft: '帮我看看',
+      legacyNoInsert: true,
+      fetchImpl: (url) =>
+        String(url).endsWith(POLISH_ROUTE)
+          ? Promise.resolve(jsonResponse({ ok: true, text: '一个清晰的请求' }))
+          : Promise.resolve(jsonResponse({ ok: true })),
+    })
+    await icon.clickPolish()
+    await icon.flush()
     assert.deepEqual(icon.applied, ['一个清晰的请求'])
     assert.equal(icon.setDraftCalls.length, 1)
     icon.unmountIcon()
+  })
+
+  it('refuses legacy setDraft fallback when phase is non-plain or occurrences are present', async () => {
+    const icon = await mountIcon({
+      draft: '帮我看看',
+      legacyNoInsert: true,
+      phase: 'sending',
+      fetchImpl: (url) =>
+        String(url).endsWith(POLISH_ROUTE)
+          ? Promise.resolve(jsonResponse({ ok: true, text: '一个清晰的请求' }))
+          : Promise.resolve(jsonResponse({ ok: true })),
+    })
+    assert.equal(icon.polishButton, undefined, 'idle button hides in non-plain phase')
+    icon.unmountIcon()
+
+    const icon2 = await mountIcon({
+      draft: '帮我看看 @a.ts',
+      legacyNoInsert: true,
+      occurrences: [{ kind: 'file' }],
+      fetchImpl: (url) =>
+        String(url).endsWith(POLISH_ROUTE)
+          ? Promise.resolve(jsonResponse({ ok: true, text: '一个清晰的请求' }))
+          : Promise.resolve(jsonResponse({ ok: true })),
+    })
+    await icon2.clickPolish()
+    await icon2.flush()
+    assert.equal(icon2.setDraftCalls.length, 0)
+    assert.equal(icon2.requests.length, 0)
+    assert.match(icon2.notices[0].text, /引用/)
+    icon2.unmountIcon()
+  })
+
+  it('aborts in-flight polish when phase leaves plain and hides when useAccess denies prompt', async () => {
+    let signal = null
+    let resolveFetch
+    const icon = await mountIcon({
+      draft: '帮我看看',
+      fetchImpl: (url, opts) => {
+        if (String(url).endsWith(POLISH_ROUTE)) {
+          signal = opts.signal
+          return new Promise((resolve) => {
+            resolveFetch = resolve
+          })
+        }
+        return Promise.resolve(jsonResponse({ ok: true }))
+      },
+    })
+    await icon.clickPolish()
+    assert.ok(signal)
+    assert.equal(signal.aborted, false)
+    icon.setPhase('sending')
+    await icon.flush()
+    assert.equal(signal.aborted, true, 'leaving plain phase aborts in-flight request')
+    resolveFetch?.(jsonResponse({ ok: true, text: '不应落地' }))
+    await icon.flush()
+    assert.equal(icon.draftNow, '帮我看看')
+    icon.unmountIcon()
+
+    const denied = await mountIcon({
+      draft: '帮我看看',
+      useAccess: (cap) => (cap === 'session/prompt' ? false : true),
+    })
+    assert.equal(denied.polishButton, undefined)
+    denied.unmountIcon()
+  })
+
+  it('uses click-time draftRev for CAS, blocks quote blocks, preserves focus, and restores focus on keyboard undo', async () => {
+    const quoteIcon = await mountIcon({
+      draft: '帮我看看',
+      hasQuoteBlocks: () => true,
+    })
+    await quoteIcon.clickPolish()
+    await quoteIcon.flush()
+    assert.equal(quoteIcon.requests.length, 0)
+    assert.match(quoteIcon.notices[0].text, /引用/)
+    quoteIcon.unmountIcon()
+
+    // Stale rev mid-flight fails closed without setDraft.
+    let resolveFetch
+    const casIcon = await mountIcon({
+      draft: '帮我看看',
+      fetchImpl: (url) =>
+        String(url).endsWith(POLISH_ROUTE)
+          ? new Promise((resolve) => {
+              resolveFetch = resolve
+            })
+          : Promise.resolve(jsonResponse({ ok: true })),
+    })
+    await casIcon.clickPolish()
+    casIcon.bumpRev()
+    resolveFetch(jsonResponse({ ok: true, text: '新版本' }))
+    await casIcon.flush()
+    assert.equal(casIcon.insertCalls[0].span.draftRev, 7)
+    assert.equal(casIcon.setDraftCalls.length, 0)
+    assert.equal(casIcon.draftNow, '帮我看看')
+    assert.match(casIcon.notices[0].text, /无法写入/)
+    casIcon.unmountIcon()
+
+    // onMouseDown preventDefault + keyboard undo focus return.
+    const focusIcon = await mountIcon({
+      draft: '帮我看看',
+      fetchImpl: (url) =>
+        String(url).endsWith(POLISH_ROUTE)
+          ? Promise.resolve(jsonResponse({ ok: true, text: '清晰版本' }))
+          : Promise.resolve(jsonResponse({ ok: true })),
+    })
+    const mdEvt = new focusIcon.dom.window.MouseEvent('mousedown', { bubbles: true, cancelable: true })
+    focusIcon.polishButton.dispatchEvent(mdEvt)
+    assert.equal(mdEvt.defaultPrevented, true)
+
+    await focusIcon.clickPolish()
+    await focusIcon.flush()
+    const undoMd = new focusIcon.dom.window.MouseEvent('mousedown', { bubbles: true, cancelable: true })
+    focusIcon.undoButton.dispatchEvent(undoMd)
+    assert.equal(undoMd.defaultPrevented, true)
+
+    focusIcon.undoButton.focus()
+    assert.equal(focusIcon.dom.window.document.activeElement, focusIcon.undoButton)
+    await focusIcon.clickUndo()
+    await focusIcon.flush()
+    assert.equal(focusIcon.draftNow, '帮我看看')
+    assert.equal(focusIcon.dom.window.document.activeElement, focusIcon.polishButton)
+    focusIcon.unmountIcon()
+  })
+
+  it('uses 5500ms TTL for error notices and 2500ms for info notices', async () => {
+    const base = await loadClient()
+    const entry = base.registeredSections.find((e) => e.spec.name === 'conversation.input.right')
+    const injected = entry.spec.inject('session-1')
+    const delays = []
+    const origSetTimeout = globalThis.setTimeout
+    globalThis.setTimeout = (_fn, ms) => {
+      delays.push(ms)
+      return origSetTimeout(() => {}, 0)
+    }
+    try {
+      injected.notify('info', 'ok')
+      injected.notify('error', 'boom')
+    } finally {
+      globalThis.setTimeout = origSetTimeout
+    }
+    assert.deepEqual(delays, [2500, 5500])
   })
 
   it('flags the draft as carrying attachments when one is present', async () => {
@@ -803,6 +1040,406 @@ describe('composer seat', { skip }, () => {
     await icon.flush()
     assert.equal(bodies[3].bypassCache, true, 'Ctrl+Z restoring pre-polish draft also bypasses cache')
     icon.unmountIcon()
+  })
+
+  it('partially polishes leading [Quote] + user text in place, preserves quote and separator, supports Undo and bypassCache', async () => {
+    const quote = '> quoted passage'
+    const draft = `${quote} 详细讲解`
+    const bodies = []
+    const icon = await mountIcon({
+      draft,
+      richAtoms: [{ kind: 'quote', offset: 0, length: quote.length }],
+      fetchImpl: async (_url, init) => {
+        bodies.push(JSON.parse(init.body))
+        return jsonResponse({ ok: true, text: '请详细讲解一下这段内容。' })
+      },
+    })
+    await icon.clickPolish()
+    await icon.flush()
+
+    assert.equal(bodies.length, 1)
+    assert.equal(bodies[0].text, '详细讲解')
+    assert.deepEqual(bodies[0].richContext, { before: ['quote'] })
+    assert.equal(bodies[0].bypassCache, undefined)
+    assert.deepEqual(icon.insertCalls[0].span, { start: 2, end: 6, draftRev: 7 })
+    assert.equal(icon.draftNow, `${quote} 请详细讲解一下这段内容。`)
+    assert.ok(icon.undoButton)
+
+    await icon.clickUndo()
+    await icon.flush()
+    assert.equal(icon.draftNow, draft)
+    assert.equal(icon.undoButton ?? null, null)
+
+    await icon.clickPolish()
+    await icon.flush()
+    assert.equal(bodies.length, 2)
+    assert.equal(bodies[1].bypassCache, true, 'clicking polish again after Undo sends bypassCache: true')
+    icon.unmountIcon()
+  })
+
+  it('handles leading [Quote][Ref], trailing [Quote], surrounding [Quote1]...[Quote2], and multiline + stripped U+FFFC', async () => {
+    // Leading [Quote][Ref] + user text
+    {
+      const q = 'QUOTE'
+      const r = '@a.ts'
+      const draft = `${q}${r} 帮我总结`
+      const bodies = []
+      const icon = await mountIcon({
+        draft,
+        occurrences: [{ kind: 'file' }],
+        richAtoms: [
+          { kind: 'quote', offset: 0, length: q.length },
+          { kind: 'ref', offset: q.length, length: r.length },
+        ],
+        fetchImpl: async (_url, init) => {
+          bodies.push(JSON.parse(init.body))
+          return jsonResponse({ ok: true, text: '请帮我总结。' })
+        },
+      })
+      await icon.clickPolish()
+      await icon.flush()
+      assert.equal(bodies[0].text, '帮我总结')
+      assert.deepEqual(bodies[0].richContext, { before: ['quote', 'ref'] })
+      assert.deepEqual(icon.insertCalls[0].span, { start: 3, end: 7, draftRev: 7 })
+      assert.equal(icon.draftNow, `${q}${r} 请帮我总结。`)
+      icon.unmountIcon()
+    }
+
+    // Trailing [Quote]
+    {
+      const q = '> q'
+      const draft = `详细讲解 ${q}`
+      const bodies = []
+      const icon = await mountIcon({
+        draft,
+        richAtoms: [{ kind: 'quote', offset: 5, length: q.length }],
+        fetchImpl: async (_url, init) => {
+          bodies.push(JSON.parse(init.body))
+          return jsonResponse({ ok: true, text: '请详细讲解一下。' })
+        },
+      })
+      await icon.clickPolish()
+      await icon.flush()
+      assert.equal(bodies[0].text, '详细讲解')
+      assert.deepEqual(bodies[0].richContext, { after: ['quote'] })
+      assert.deepEqual(icon.insertCalls[0].span, { start: 0, end: 4, draftRev: 7 })
+      assert.equal(icon.draftNow, `请详细讲解一下。 ${q}`)
+      icon.unmountIcon()
+    }
+
+    // Surrounding [Quote1] text [Quote2]
+    {
+      const q1 = '[Q1]'
+      const q2 = '[Q2]'
+      const draft = `${q1} 对比这两段 ${q2}`
+      const bodies = []
+      const icon = await mountIcon({
+        draft,
+        richAtoms: [
+          { kind: 'quote', offset: 0, length: q1.length },
+          { kind: 'quote', offset: q1.length + 7, length: q2.length },
+        ],
+        fetchImpl: async (_url, init) => {
+          bodies.push(JSON.parse(init.body))
+          return jsonResponse({ ok: true, text: '请对比这两段内容。' })
+        },
+      })
+      await icon.clickPolish()
+      await icon.flush()
+      assert.equal(bodies[0].text, '对比这两段')
+      assert.deepEqual(bodies[0].richContext, { before: ['quote'], after: ['quote'] })
+      assert.equal(icon.draftNow, `${q1} 请对比这两段内容。 ${q2}`)
+      await icon.clickUndo()
+      await icon.flush()
+      assert.equal(icon.draftNow, draft)
+      icon.unmountIcon()
+    }
+
+    // Multiline user text + stripped \uFFFC
+    {
+      const q = '> header'
+      const draft = `${q}\n多行\n文本`
+      const icon = await mountIcon({
+        draft,
+        richAtoms: [{ kind: 'quote', offset: 0, length: q.length }],
+        fetchImpl: async () => jsonResponse({ ok: true, text: '第一行\uFFFC\n第二行' }),
+      })
+      await icon.clickPolish()
+      await icon.flush()
+      assert.equal(icon.draftNow, `${q}\n第一行\n第二行`)
+      await icon.clickUndo()
+      await icon.flush()
+      assert.equal(icon.draftNow, draft)
+      icon.unmountIcon()
+    }
+  })
+
+  it('notifies polishNoUserText for quote-only draft and polishHasRichBlocks for >=2 non-empty gaps', async () => {
+    const quoteOnly = await mountIcon({
+      draft: '> quote   ',
+      richAtoms: [{ kind: 'quote', offset: 0, length: 7 }],
+    })
+    assert.ok(quoteOnly.polishButton, 'button stays visible on quote-only draft')
+    await quoteOnly.clickPolish()
+    await quoteOnly.flush()
+    assert.equal(quoteOnly.requests.length, 0)
+    assert.deepEqual(quoteOnly.notices, [{ level: 'info', text: '请先输入需要润色的内容。' }])
+    quoteOnly.unmountIcon()
+
+    const interleaved = await mountIcon({
+      draft: '把 @a 和 @b 合并',
+      occurrences: [{ kind: 'file' }, { kind: 'file' }],
+      richAtoms: [
+        { kind: 'ref', offset: 2, length: 2 },
+        { kind: 'ref', offset: 7, length: 2 },
+      ],
+    })
+    await interleaved.clickPolish()
+    await interleaved.flush()
+    assert.equal(interleaved.requests.length, 0)
+    assert.deepEqual(interleaved.notices, [{ level: 'info', text: '含引用卡片或引用块时暂不支持保真润色。' }])
+    interleaved.unmountIcon()
+  })
+
+  it('fails closed on null snapshot, hasCommand, mismatched text, overlapping atoms, and ref count mismatch', async () => {
+    const cases = [
+      { draft: '帮我看看', readRichDraft: () => null },
+      { draft: '帮我看看', richAtoms: [{ kind: 'quote', offset: 0, length: 2 }], richHasCommand: true },
+      { draft: '帮我看看', readRichDraft: () => ({ text: '不一致', hasCommand: false, atoms: [] }) },
+      {
+        draft: 'abcdefg',
+        readRichDraft: () => ({
+          text: 'abcdefg',
+          hasCommand: false,
+          atoms: [
+            { kind: 'quote', offset: 0, length: 4 },
+            { kind: 'quote', offset: 2, length: 3 },
+          ],
+        }),
+      },
+      {
+        draft: '@a 帮我看看',
+        occurrences: [],
+        richAtoms: [{ kind: 'ref', offset: 0, length: 2 }],
+      },
+    ]
+    for (const c of cases) {
+      const icon = await mountIcon(c)
+      await icon.clickPolish()
+      await icon.flush()
+      assert.equal(icon.requests.length, 0, 'fail-closed case must not send fetch')
+      assert.equal(icon.insertCalls.length, 0)
+      assert.equal(icon.notices[0]?.level, 'info')
+      assert.match(icon.notices[0]?.text ?? '', /引用/)
+      icon.unmountIcon()
+    }
+  })
+
+  it('falls back to legacy P0 behavior when readRichDraft is undefined or omitted', async () => {
+    const legacy = await mountIcon({
+      draft: '帮我看看',
+      readRichDraft: () => undefined,
+      occurrences: [{ kind: 'file' }],
+    })
+    await legacy.clickPolish()
+    await legacy.flush()
+    assert.equal(legacy.requests.length, 0)
+    assert.match(legacy.notices[0].text, /引用/)
+    legacy.unmountIcon()
+  })
+
+  it('notifies polishNoChanges when polished text equals editText, and errors when cleaned result is empty', async () => {
+    const noOp = await mountIcon({
+      draft: '> q 详细讲解',
+      richAtoms: [{ kind: 'quote', offset: 0, length: 3 }],
+      fetchImpl: async () => jsonResponse({ ok: true, text: '详细讲解' }),
+    })
+    await noOp.clickPolish()
+    await noOp.flush()
+    assert.equal(noOp.insertCalls.length, 0)
+    assert.equal(noOp.undoButton ?? null, null)
+    assert.deepEqual(noOp.notices, [{ level: 'info', text: '原文已足够清晰，未做改动。' }])
+    noOp.unmountIcon()
+
+    const onlyPlaceholder = await mountIcon({
+      draft: '> q 详细讲解',
+      richAtoms: [{ kind: 'quote', offset: 0, length: 3 }],
+      fetchImpl: async () => jsonResponse({ ok: true, text: '\uFFFC' }),
+    })
+    await onlyPlaceholder.clickPolish()
+    await onlyPlaceholder.flush()
+    assert.equal(onlyPlaceholder.insertCalls.length, 0)
+    assert.equal(onlyPlaceholder.notices[0].level, 'error')
+    assert.match(onlyPlaceholder.notices[0].text, /没有给出可用的正文/)
+    onlyPlaceholder.unmountIcon()
+  })
+
+  it('slots.register inject(sessionId) exposes readRichDraft returning plain POJO or undefined', async () => {
+    const base = await loadClient()
+    const entry = base.registeredSections.find((e) => e.spec.name === 'conversation.input.right')
+    const injected = entry.spec.inject('session-1')
+    assert.equal(typeof injected.readRichDraft, 'function')
+    // Stub shell in loadClient has no draftSnapshot -> returns undefined.
+    assert.equal(injected.readRichDraft(), undefined)
+  })
+
+  it('passes raw DraftQuote.text (without > prefix) in richContext.quotes before and after the user span', async () => {
+    const rawQ = '讲任何新概念前，先把符号说明白。这次讲反向传播。'
+    const formattedQ = `> ${rawQ}`
+    const bodies = []
+    const icon = await mountIcon({
+      draft: `${formattedQ} 详细讲解`,
+      richAtoms: [{ kind: 'quote', offset: 0, length: formattedQ.length, text: rawQ }],
+      fetchImpl: async (_url, init) => {
+        bodies.push(JSON.parse(init.body))
+        return jsonResponse({ ok: true, text: '请详细讲解反向传播的符号含义。' })
+      },
+    })
+    await icon.clickPolish()
+    await icon.flush()
+    assert.equal(bodies[0].text, '详细讲解')
+    assert.deepEqual(bodies[0].richContext, {
+      before: ['quote'],
+      quotes: [{ position: 'before', text: rawQ }],
+    })
+    assert.ok(!bodies[0].richContext.quotes[0].text.startsWith('>'))
+    icon.unmountIcon()
+
+    const q1 = '方案 A：Redis 锁'
+    const q2 = '方案 B：乐观锁'
+    const f1 = `> ${q1}`
+    const f2 = `> ${q2}`
+    const draft2 = `${f1} 按这个改 ${f2}`
+    const offset2 = f1.length + ' 按这个改 '.length
+    const bodies2 = []
+    const icon2 = await mountIcon({
+      draft: draft2,
+      richAtoms: [
+        { kind: 'quote', offset: 0, length: f1.length, text: q1 },
+        { kind: 'quote', offset: offset2, length: f2.length, text: q2 },
+      ],
+      fetchImpl: async (_url, init) => {
+        bodies2.push(JSON.parse(init.body))
+        return jsonResponse({ ok: true, text: '请按方案 A 修改。' })
+      },
+    })
+    await icon2.clickPolish()
+    await icon2.flush()
+    assert.deepEqual(bodies2[0].richContext, {
+      before: ['quote'],
+      after: ['quote'],
+      quotes: [
+        { position: 'before', text: q1 },
+        { position: 'after', text: q2 },
+      ],
+    })
+    icon2.unmountIcon()
+  })
+
+  it('sanitizes and truncates quote excerpts by code point (400 single / 600 total / 8 max) without splitting surrogates', async () => {
+    const loneSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+    const q1 = `${'甲'.repeat(240)}😀${'乙'.repeat(240)}😀😀` // 483 code points
+    const q2 = `\u0000\u0007  \r\n  ${'🚀'.repeat(300)}\uFFFC\uE100  ` // 300 emoji after cleaning
+    const draft = `${q1} ${q2} 详细讲解`
+    const q2Start = q1.length + 1
+    const bodies = []
+    const icon = await mountIcon({
+      draft,
+      richAtoms: [
+        { kind: 'quote', offset: 0, length: q1.length, text: q1 },
+        { kind: 'quote', offset: q2Start, length: q2.length, text: q2 },
+      ],
+      fetchImpl: async (_url, init) => {
+        bodies.push(JSON.parse(init.body))
+        return jsonResponse({ ok: true, text: '请详细讲解。' })
+      },
+    })
+    await icon.clickPolish()
+    await icon.flush()
+    const quotes = bodies[0].richContext.quotes
+    assert.equal(quotes.length, 2)
+    const lens = quotes.map((q) => Array.from(q.text).length)
+    assert.ok(lens[0] <= 400, `single quote capped at 400 code points, got ${lens[0]}`)
+    assert.ok(lens[0] + lens[1] <= 600, `total capped at 600 code points, got ${lens[0] + lens[1]}`)
+    assert.ok(quotes[0].text.includes('\n...\n'), 'oversized single excerpt keeps head and tail sample')
+    for (const q of quotes) {
+      assert.equal(loneSurrogateRe.test(q.text), false, 'must not split UTF-16 surrogate pairs')
+      assert.doesNotMatch(q.text, /[\uE100-\uE11D\uFFFC\u0000-\u0008]/u)
+      assert.ok(!q.text.includes('\r'))
+    }
+    icon.unmountIcon()
+
+    // Many tiny quotes: cap at 8 entries, skip whitespace/control-only entries.
+    const atoms = []
+    const pieces = []
+    let cursor = 0
+    for (let i = 0; i < 10; i += 1) {
+      const t = `Q${i}`
+      atoms.push({ kind: 'quote', offset: cursor, length: t.length, text: i === 3 ? '\u0000 \uFFFC ' : t })
+      pieces.push(t)
+      cursor += t.length
+    }
+    const tailDraft = `${pieces.join('')} 详细讲解`
+    const icon2 = await mountIcon({
+      draft: tailDraft,
+      richAtoms: atoms,
+      fetchImpl: async (_url, init) => {
+        bodies.push(JSON.parse(init.body))
+        return jsonResponse({ ok: true, text: '请详细讲解。' })
+      },
+    })
+    await icon2.clickPolish()
+    await icon2.flush()
+    assert.equal(bodies.at(-1).richContext.quotes.length, 8)
+    assert.ok(bodies.at(-1).richContext.quotes.every((q) => q.text !== ''))
+    icon2.unmountIcon()
+  })
+
+  it('does not send richContext.quotes for reference-chip-only drafts', async () => {
+    const draft = '@index.js 帮我看看'
+    const bodies = []
+    const icon = await mountIcon({
+      draft,
+      occurrences: [{ kind: 'file' }],
+      richAtoms: [{ kind: 'ref', offset: 0, length: 9, text: 'index.js' }],
+      fetchImpl: async (_url, init) => {
+        bodies.push(JSON.parse(init.body))
+        return jsonResponse({ ok: true, text: '请帮我看看这个文件。' })
+      },
+    })
+    await icon.clickPolish()
+    await icon.flush()
+    assert.deepEqual(bodies[0].richContext, { before: ['ref'] })
+    icon.unmountIcon()
+  })
+
+  it('readRichDraft extracts plain-POJO quote text from shell.draftSnapshot.quotes', async () => {
+    const snap = {
+      text: '> 原文内容 详细讲解',
+      references: [],
+      quotes: [
+        {
+          offset: 0,
+          length: 6,
+          text: '原文内容',
+          summary: { label: '摘要', title: '标题', body: '展示用 body 不应被当作正文' },
+        },
+      ],
+    }
+    const base = await loadClient({
+      sessionShells: {
+        'session-q': { draftSnapshot: snap },
+      },
+    })
+    const entry = base.registeredSections.find((e) => e.spec.name === 'conversation.input.right')
+    const out = entry.spec.inject('session-q').readRichDraft()
+    assert.deepEqual(out, {
+      text: '> 原文内容 详细讲解',
+      hasCommand: false,
+      atoms: [{ kind: 'quote', offset: 0, length: 6, text: '原文内容' }],
+    })
+    assert.deepEqual(JSON.parse(JSON.stringify(out)), out)
+    assert.equal(Object.getPrototypeOf(out), Object.prototype)
   })
 })
 
